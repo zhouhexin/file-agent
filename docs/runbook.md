@@ -1,5 +1,21 @@
 # File Agent Runbook
 
+`harness chat-e2e-run` 在独立测试库按最终聊天回执核对文件、要点和引用。`harness chat-e2e-improve --live` 基于开发集提出一版候选并真正复测，`harness chat-e2e-compare` 零模型调用独立复算。[端到端测试和改进入口](evidence-evaluation-test/harness-chat-end-to-end.md)
+
+独立测试可用 `EVIDENCE_SHADOW_LLM_PROVIDER=codex-login` 让在线证据评估与聊天共用 `CHAT_CODEX_MODEL`。`evidence_evaluation.shadow` 记录实际选择的配置身份，固定证据包的离线 API 评估有自己的入口。[统一模型复测](evidence-evaluation-test/planner-0001-rollout.md#统一模型后的复测)
+
+Harness 多轮策略使用 `harness multi-round-tune` 读取三份独立测试数据，默认零调用。`--live` 仅调用建议器，候选在开发轨迹上回放。`harness multi-round-compare` 校验封存文件并复算分数。[多轮策略操作](evidence-evaluation-test/harness-multi-round-policy.md)
+
+规划策略快照以内容散列保存。`harness planner-snapshot-stage` 从封存实验登记，`planner-snapshot-show --id` 校验落盘。配置快照 ID 后重启对应服务，可以从 Shadow 观察，再由操作者逐步启用。回退时选择之前的 ID 或清空 ID。[配置、核对与回退](evidence-evaluation-test/planner-snapshots.md)
+
+冻结保留题使用 `harness holdout-test` 选择候选批次、版本、冻结题集和本次总预算。默认零模型调用，追加 `--live` 运行配对首轮规划。`harness holdout-compare` 可独立复算，原保留题和新增题分别出分。[命令及预算说明](evidence-evaluation-test/frozen-holdout-comparison.md)
+
+独立测试环境可用 `CHAT_LLM_PROVIDER=codex-login` 切换聊天模型。配置 `CHAT_CODEX_MODEL` 和传输方式后，通过测试启动器重启 API 和分析 worker。聊天代理可通过 `CHAT_CODEX_PROXY_URL` 单独指定。切回原 API 时设置 `CHAT_LLM_PROVIDER=openai-compatible`。适用范围与操作见[测试聊天使用本机 Codex 登录](evidence-evaluation-test/chat-codex-login.md)。
+
+`repair-freeze`可通过`recorded-contract-diagnostics-v2`诊断引用承接已完成的开发`repair-test`：宿主重验来源、版本及身份后，将最新反馈交建议器，不手写成绩。新批次协议v3，已知旧v1/v2保持只读兼容。一次建议及固定复测的预算、停止条件见[有限改进](evidence-evaluation-test/harness-contract-final-attempt-plan.md)。
+
+Harness提示优化启动前新增范围检查：`harness optimization-scope --source <已完成C实验> [--output <新实验目录>]`。默认零模型调用，保留全量开发题和原分数；campaign-run、campaign-loop和adaptive-iterate的CLI在固定分支或未核验范围阻塞时返回SCOPE_BLOCKED，live也不请求模型。操作说明见[范围检查](evidence-evaluation-test/harness-optimization-scope-usage.md)。
+
 Harness 逐版自修复测试使用独立 `repair-*` 协议：冻结与真实对照分开授权，每个安全冻结版本都有结果，不按分数筛选，不自动留用。Windows 命令、预算和停止规则见[逐版本测试](evidence-evaluation-test/harness-frozen-repair-versions-usage.md)。旧入口保持原样。
 
 冻结生成 v2 在同一预算内记录单版调用失败并继续下一版，连续基础设施失败到阈值或账号访问受限时停止。部分冻结不会再报告为全部已就绪；已知 v1 的0001等已有版本仍可独立测试，不覆盖旧目录。
@@ -420,7 +436,7 @@ LLM_CLASSIFICATION_ALLOW_FREE_PATHS=true
 
 ## 4.2 证据状态旁观评估（2026-10-28）
 
-2026-10-29独立测试请优先使用[专用env与新库流程](evidence-evaluation-test/standalone.md)：`runtime/evidence-test/.env`含24项配置，由`scripts/run_evidence_test.py`隔离加载；新库须先由管理员创建，再执行启动器的`migrate`建表。以下source覆盖方式保留为旧用法，不与独立启动器混用。
+2026-10-29独立测试请优先使用[专用env与新库流程](evidence-evaluation-test/standalone.md)：`runtime/evidence-test/.env`由`scripts/run_evidence_test.py`隔离加载；新库须先由管理员创建，再执行启动器的`migrate`建表。以下source覆盖方式保留为旧用法，不与独立启动器混用。
 2026-10-30测试env单独设置 `EVIDENCE_EVALUATION_TIMEOUT_SECONDS=60`，应用默认仍为20秒。
 回答按局部原文校验否定关系，拒绝原因写入 `evidence_answer.claims_validated`；全部被拒时与格式修复共用
 既有的一次修复预算，仍受总调用/输入限制。修改后重启API和analysis；详见[修复与文件清单](2026-10-30-evaluation-timeout-and-answer-support-fix.md)。
@@ -434,7 +450,19 @@ LLM_CLASSIFICATION_ALLOW_FREE_PATHS=true
 如果证据回答由 AGENT worker 执行，也重启该 worker。shadow 在证据包建立后、生成答案前，
 只读检查 MISSING、CONFLICT、OUTDATED 并记录诊断，失败不阻断原回答。
 语义检查还需原有 `LLM_ENABLED=true` 与模型连接配置；LLM 关闭时仅核对技术版本，语义为 NOT_EVALUATED。
-不会自动补搜、拒答、修改文件或在普通用户界面展示内部评估结果。
+Shadow 默认只记录诊断。显式设置 `EVIDENCE_ANSWER_REQUIREMENT_REPORT_ENABLED=true` 后，
+普通证据回答会记录逐项状态，并在聊天中列出本次证据确认缺失的要点。
+设置后重启 API 和执行聊天的 Agent worker。详见[逐项证据验收](evidence-evaluation-test/evidence-requirement-reporting.md)。
+
+在已有完整真实开发结果时，可按[Harness 自主实验](evidence-evaluation-test/harness-autonomous-runtime-evolution.md)
+启动运行代码候选的自动迭代。真实聊天、建议和总耗时各有预算，封存结果可以离线复核。
+
+可用 `harness chat-e2e-replay-failure` 回放一条已封存的开发题首轮规划故障。命令需要独立测试库和原文件版本，两组共用只读快照，零模型调用。[操作步骤](evidence-evaluation-test/harness-next-evolution-plan.md#首次同一故障回放)
+
+可用 `harness chat-e2e-replay-improve` 读取回放报告并预检。加 `--live` 才请求一次建议器，自动在两道开发题上验证候选补搜。[测试命令](evidence-evaluation-test/harness-next-evolution-plan.md#让-harness-读回放并提一个新方案)
+例如 `--max-rounds 1 --max-advisor-requests 3` 允许最多三次建议请求，用于获得一份可复测的候选。被拒的提案留在该轮的 `proposal-rejections/`。
+加 `--compact-feedback` 时，建议器每题只看最近退步、未解决的问题和一条诊断。预检会报告缩减后的反馈题数和输入字符量。
+精简模式还会附最近实际验证的候选、已发现的改法与相关反例。重复提案会在同一轮返回已试记录并消耗一次建议请求，不启动重复聊天。
 
 ```dotenv
 EVIDENCE_EVALUATION_MODE=shadow

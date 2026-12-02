@@ -473,6 +473,9 @@ Response:
 `managed_file_result`、`document_results` 或 `evidence_answer_result` 提供，前端不得从
 `presentation` 反推 Tool、物理路径或文件正文。
 
+启用逐项证据报告时，`evidence_answer_result.missing_requirements` 可选地返回本次证据未支持的
+要点名称数组。每个名称取自用户本轮原话。评估失败或缺失无法确认时可以省略该字段。
+
 受管目录列举结果同时返回安全定位键和业务展示名称：
 
 ```json

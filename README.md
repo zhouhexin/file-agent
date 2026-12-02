@@ -1,5 +1,21 @@
 # File Agent
 
+Harness 可用 `chat-e2e-run` 跑真实聊天对照，再用 `chat-e2e-improve` 基于最终回执提出候选并复测。[端到端验收](docs/evidence-evaluation-test/harness-chat-end-to-end.md)
+
+独立测试库的聊天与在线 Shadow 评估可统一走 Codex 登录，共用 `CHAT_CODEX_MODEL`。[测试配置](docs/evidence-evaluation-test/standalone.md)
+普通证据问答可开启逐项证据审计，并在聊天中显示已确认缺失的要点。[逐项证据验收](docs/evidence-evaluation-test/evidence-requirement-reporting.md)
+独立测试环境可用 `chat-e2e-evolve` 自动生成运行条件、进行真实聊天对照并迭代。可用 `--max-advisor-requests` 给提案修正留出请求次数，用 `--compact-feedback` 精简建议器收到的逐题反馈。[Harness 自主实验](docs/evidence-evaluation-test/harness-autonomous-runtime-evolution.md)
+
+`chat-e2e-replay-failure` 可在只读测试库给两组注入同一首轮规划故障，检查检索结果在哪一步被筛掉。该命令零模型调用。[同一故障回放](docs/evidence-evaluation-test/harness-next-evolution-plan.md#首次同一故障回放)
+
+`chat-e2e-replay-improve` 读取同一故障报告，显式加 `--live` 时让建议器选一项补搜改法并自动回放两题。[测试命令](docs/evidence-evaluation-test/harness-next-evolution-plan.md#让-harness-读回放并提一个新方案)
+
+Harness 多轮回答策略可用 `multi-round-tune` 在操作者给出的边界内生成候选并回放开发轨迹，`multi-round-compare` 可独立复算。默认只预检。[输入格式和命令](docs/evidence-evaluation-test/harness-multi-round-policy.md)
+
+Harness逐版建议现支持绑定已完成开发复测的v2诊断引用，自动重建最新反馈、已测候选和参数实际长度，再交建议器提出新版本；新批次为v3，旧v1/v2按原协议重放。本轮一次建议及停止条件见[有限改进执行说明](docs/evidence-evaluation-test/harness-contract-final-attempt-plan.md)。
+
+Harness优化范围检查：自主提示优化的CLI会先检查开发题是否包含候选无法影响的固定分支；阻塞时返回 `SCOPE_BLOCKED`，即使加live也不启动付费循环。旧题、Gold和严格评分不变。零调用审计命令见[优化范围与验收衔接](docs/evidence-evaluation-test/harness-optimization-scope-usage.md)。
+
 Harness 自修复逐版测试：`repair-freeze` 诊断并冻结受限补丁、运行模拟；`repair-test --version ...` 或显式 `--all` 对照每个安全版本。无选优、无自动留用，旧参考不变。默认零调用，完整命令见[逐版本操作文档](docs/evidence-evaluation-test/harness-frozen-repair-versions-usage.md)。
 
 冻结生成 v2 将单次连接失败记为该版本 GENERATION_FAILED，并在原预算内继续下一版；部分成功显示 PARTIAL_VERSIONS_FROZEN。已知旧批次的冻结版本保持只读可测，不需重生成。
@@ -45,6 +61,12 @@ File Agent 不是传统网盘，也不是只会问答的知识库系统。用户
 
   Codex整批失败时先执行`python scripts/run_evidence_test.py harness codex-probe`零调用检查，再显式`codex-probe --live`以固定假问题调用一次。已修复非致命`item.error`启动提示被误判为工具事件，实际工具及失败终态仍拒绝；新调用记录脱敏事件摘要。见[单次探针步骤](docs/evidence-evaluation-test/harness-adaptive-stage-c-usage.md#14-codex启动事件修复后先单次探针)，旧v1保留，单次成功后才用新v2目录三轮复测。
 
+独立测试环境的聊天可用 `CHAT_LLM_PROVIDER=codex-login` 复用本机 Codex 登录。默认使用 `openai-compatible`，切换后重启测试 API 和分析 worker。详见[测试聊天配置](docs/evidence-evaluation-test/chat-codex-login.md)。
+
+使用 `harness holdout-test` 在固定保留题上对照已冻结参考与候选。默认只预检，追加 `--live` 才调用模型。`harness holdout-compare` 从原始记录独立核分。[运行步骤](docs/evidence-evaluation-test/frozen-holdout-comparison.md)
+
+通过 `harness planner-snapshot-stage` 可登记已测试的规划候选。用 `ADAPTIVE_PLANNER_SNAPSHOT_ID` 选择快照，并通过现有 Shadow 模式试运行。模型配置仍独立选择。[快照操作说明](docs/evidence-evaluation-test/planner-snapshots.md)
+
   WebSocket连接被重置时，可在测试env设`EVIDENCE_HARNESS_CODEX_TRANSPORT=https`，沿用ChatGPT登录并明确使用HTTPS流；本机已配置。适配器收到error通知后等待真实终态，保留60秒时限和失败/JSON/工具检查。原API不受影响，旧auto模式仍可选择，见[HTTPS操作步骤](docs/evidence-evaluation-test/harness-adaptive-stage-c-usage.md#15-websocket被重置时改用https)。
 
   隔离worker已改为只使用宿主明确传入的测试配置，不再向上寻找`.env`。首次真实实验受阻后的新目录复测命令见[修复后复测](docs/evidence-evaluation-test/harness-self-improvement-usage.md#9-env隔离问题修复后的复测)，无需修改env或重启服务。
@@ -60,7 +82,7 @@ File Agent 不是传统网盘，也不是只会问答的知识库系统。用户
 - [显式来源检索修复](docs/2026-10-30-source-scope-grounding-fix.md)：拒绝模型拼造精确短语和混淆历史/当前时间过滤，最多一次参数纠错后继续原任务。
 - [证据评估验证报告](docs/2026-10-28-evidence-evaluator-validation.md)：64条合成案例、回归结果与真实模型尚未验收的边界。
 - [真实文件证据评估测试](docs/evidence-evaluation-test/real-files.md)：使用自己上传的真实文件，按上传、解析、全文索引、检索、评估执行；附独立覆盖配置与运行步骤。
-- [独立测试库与精简env](docs/evidence-evaluation-test/standalone.md)：24项专用配置、独立文件目录、管理员建库SQL和隔离启动入口，评估等待上限60秒。
+- [独立测试库与精简env](docs/evidence-evaluation-test/standalone.md)：专用配置、独立文件目录、管理员建库SQL和隔离启动入口，评估等待上限60秒。
 - [评估超时与回答校验修复](docs/2026-10-30-evaluation-timeout-and-answer-support-fix.md)：局部原文否定校验、拒绝原因日志及既有预算内的一次回答纠错。
 - `docs/2026-09-23-workbuddy-generic-extraction-excel-template-safety-plan.md`：WorkBuddy 提取、旧 XLS 网格预检、完整提取状态恢复和 Excel 版本化发布边界。
 - `docs/2026-09-22-workbuddy-confirm-save-recovery-plan.md`：WorkBuddy 确认保存、复杂模板修复及实际验收进度。

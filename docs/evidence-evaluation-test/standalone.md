@@ -5,8 +5,9 @@
 
 ## 1. 已准备好的文件
 
-- **实际使用的env：`runtime/evidence-test/.env`**，有24个配置项，权限0600，已被Git忽略。
+- **实际使用的env：`runtime/evidence-test/.env`**，权限0600，已被Git忽略。
 - 测试专用评估等待上限：`EVIDENCE_EVALUATION_TIMEOUT_SECONDS=60`；普通模型调用沿用180秒默认值。
+- 普通聊天的逐项证据审计和缺失提示可用 `EVIDENCE_ANSWER_REQUIREMENT_REPORT_ENABLED=true` 开启，见[逐项证据验收](evidence-requirement-reporting.md)。
 - 可分享的无密钥模板：[standalone.env.example](standalone.env.example)。
 - 管理员建库SQL：[01-create-database.sql](01-create-database.sql)。
 - 管理员启用扩展SQL：[02-enable-extensions.sql](02-enable-extensions.sql)。
@@ -77,6 +78,10 @@ migrate在新库执行正式Alembic `upgrade head` 建表，不使用自动creat
 它不加载根.env、不继承终端里旧的DATABASE_URL/LLM密钥/MANAGED_ROOT等应用配置。
 所有动作先检查数据库名为`file_agent_evidence_test_`前缀、存储及日志路径位于独立目录，校验不通过即退出。
 因此无需source旧env或把精简文件覆盖到根.env。
+
+如果需要让测试聊天使用本机 Codex 登录，可在独立 `.env` 设置 `CHAT_LLM_PROVIDER=codex-login`。具体模型、代理和切回 API 的步骤见[测试聊天配置](chat-codex-login.md)。
+
+聊天和在线 Shadow 使用同一模型时，另设 `EVIDENCE_SHADOW_LLM_PROVIDER=codex-login`，两处沿用 `CHAT_CODEX_MODEL`。评估日志记录所选模型和供应商。固定证据包的独立离线评估仍按原 API 配置运行。[统一模型复测记录](planner-0001-rollout.md#统一模型后的复测)
 
 前端沿用项目既有方式在`apps/web`中运行`npm run dev`，开发代理仍指向8000。
 新库没有旧账号，需要在聊天应用注册新测试账号；旧token不适用于新JWT密钥，先退出旧登录。
