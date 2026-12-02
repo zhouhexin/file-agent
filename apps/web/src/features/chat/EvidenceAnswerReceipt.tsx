@@ -25,6 +25,7 @@ export function EvidenceAnswerReceipt({
   result,
   onOpenDocument,
 }: EvidenceAnswerReceiptProps) {
+  const missingRequirements = result.missing_requirements ?? [];
   /** 将页码、工作表和单元格转换为普通用户可核对的来源位置。 */
   function formatEvidenceLocation(item: EvidenceAnswerEvidenceItem) {
     const locations: string[] = [];
@@ -38,6 +39,16 @@ export function EvidenceAnswerReceipt({
     <section className="evidence-answer-receipt">
       {/* 回答正文不显示 [1] 等内部引用索引；可追溯文件统一由下方文件卡承载。 */}
       <div className="evidence-answer-text">{result.answer}</div>
+      {missingRequirements.length > 0 && (
+        <section className="evidence-answer-missing" aria-label="本次证据未找到依据的要点">
+          <strong>本次证据未找到依据</strong>
+          <ul>
+            {missingRequirements.map((requirement) => (
+              <li key={requirement}>{requirement}</li>
+            ))}
+          </ul>
+        </section>
+      )}
       {result.limitations.length > 0 ? (
         <div className="evidence-answer-limitations">
           {result.limitations.map((value) => (

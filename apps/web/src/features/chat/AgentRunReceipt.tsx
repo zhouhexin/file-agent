@@ -262,6 +262,15 @@ export function AgentRunReceipt({
           result={taskResult.evidence_answer_result}
           onOpenDocument={onOpenDocument}
         />
+        {/* 已核实的部分答案可以先显示，后续文件选择仍使用原有确认入口。 */}
+        {taskResult.file_selection_result && token ? (
+          <FileSelectionReceipt
+            result={taskResult.file_selection_result}
+            token={token}
+            onOpenDocument={onOpenDocument}
+            onResolved={onFollowupResult}
+          />
+        ) : null}
         {!presentation ? <SearchContextSummary context={taskResult.search_context} /> : null}
       </>
     );

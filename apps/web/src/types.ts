@@ -429,6 +429,8 @@ export type EvidenceAnswerResult = {
   status: string;
   answer: string;
   limitations: string[];
+  // 可选字段，旧回执和未能确认缺失的本轮回答均可省略。
+  missing_requirements?: string[];
   files: EvidenceAnswerFile[];
   cached: boolean;
 };
