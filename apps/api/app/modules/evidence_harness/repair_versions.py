@@ -19,13 +19,18 @@ from app.modules.evidence_harness.improvement import iteration_comparator as sco
 from app.modules.evidence_harness.improvement.executor import Journal, run_checks
 from app.modules.evidence_harness.improvement.isolation import (
     snapshot, file_manifest, trusted_code_ref, canonical_code, probe_sandbox,
+    PRE_CHAT_PROXY_TRUSTED_REF, CHAT_PROXY_TRUSTED_REF, PRE_PLANNER_SNAPSHOT_TRUSTED_REF,
 )
 from app.modules.evidence_harness.improvement.planning_feedback import application_intent_contract
 from app.modules.evidence_harness.improvement.planning_diagnosis import parameter_diagnostics, tool_contracts
 from app.modules.evidence_harness.routing.diagnostics import normalized_intent
 from app.modules.llm.client import LLMResponseError
 
-VERSION = "frozen-repair-versions-v2"
+VERSION = "frozen-repair-versions-v3"
+KNOWN_V3_CONTROLLER_REF = "6e311bb0f104b31dd2318206d6fc292d35b436649d462648e78535cc50692f18"
+PRE_PLANNER_SNAPSHOT_V3_CONTROLLER_REF = "f97b8150b783620f93c887d6ee8def567b21abbbc48956d96fa8f4616af4cf0f"
+PRE_FEEDBACK_VERSION = "frozen-repair-versions-v2"
+PRE_FEEDBACK_CONTROLLER_REF = "6fff18b90ee9d180e1a9274c0fa63cd0a8ccb5d6d2d2ec6ed662c88b4cb8aee5"
 LEGACY_VERSION = "frozen-repair-versions-v1"
 # 仅兼容修复前的已知控制器，旧补丁、请求与评分仍须逐项重建，不改写原文件。
 LEGACY_CONTROLLER_REF = "2ae38a5395b87797b2bcb04ecc492aef8eccaa2db87d4c62b25c7793e2a9c533"
@@ -87,7 +92,8 @@ class RepairJournal(Journal):
 
 def controller_ref():
     """新协议绑定自身和复用的参考执行器，不改变旧控制器身份。"""
-    return digest([hashlib.sha256(canonical_code(Path(__file__))).hexdigest(), reference.controller_ref()])
+    return digest([hashlib.sha256(canonical_code(Path(__file__))).hexdigest(), reference.controller_ref(),
+                   hashlib.sha256(canonical_code(Path(__file__).with_name("repair_feedback.py"))).hexdigest()])
 
 
 def _read_diagnostics(path):
@@ -103,6 +109,11 @@ def _read_diagnostics(path):
 
 def diagnose(data):
     """只从真实状态及实际输入模型分类；不把自由错误文字、问题全文或 Gold 交给模型。"""
+    latest = None
+    if data.get("schema_version") == "recorded-contract-diagnostics-v2":
+        from app.modules.evidence_harness.repair_feedback import latest_context
+        latest = latest_context(data)
+        data = latest["recorded"]  # 新协议只信已独立重验的源记录，不信文件自报的成绩或错误。
     categories, parameters, intents, fallback_tools = Counter(), Counter(), Counter(), Counter()
     calls, trials = data.get("calls", []), data.get("trials", [])
     for call in calls:
@@ -121,9 +132,12 @@ def diagnose(data):
             for step in (plan.get("tool_plan") or {}).get("steps", []):
                 if step.get("tool_name") == "intent-summary":
                     fallback_tools["RULE_INTENT_SUMMARY"] += 1
-    return {"model_failures": dict(categories), "parameter_errors": dict(parameters),
+    result = {"model_failures": dict(categories), "parameter_errors": dict(parameters),
         "intent_mapping": dict(intents), "fallback_observations": dict(fallback_tools),
         "certainty": "RECORDED_EVENTS_AND_CURRENT_VALIDATORS", "network_root_cause": "NOT_PROVEN"}
+    if latest is not None:
+        result["latest_development_context"] = {k: v for k, v in latest.items() if k != "recorded"}
+    return result
 
 
 def contract_text(kind):
@@ -187,11 +201,22 @@ def _base_authorization(auth):
 
 def _payload(checked, diagnosis, number):
     """提供开发反馈、固定旧参考和真实契约，不向建议器传人工标签或保留题。"""
-    context = {**checked["context"], "diagnosis": diagnosis,
+    latest = diagnosis.get("latest_development_context")
+    packet, history = checked["feedback"], checked["history"]
+    if latest is not None:
+        if (latest["development_inputs_ref"] != digest(checked["inputs"])
+                or latest["development_gold_ref"] != digest(checked["gold"])
+                or latest["profile"] != checked["profile"] or latest["baseline_manifest"] != checked["metadata"]["baseline_manifest"]):
+            raise ValueError("REPAIR_LATEST_FEEDBACK_IDENTITY_MISMATCH")
+        packet, history = latest["feedback"], [*history, latest["history_entry"]]
+    context = {**checked["context"], "diagnosis": {k: v for k, v in diagnosis.items() if k != "latest_development_context"},
         "reference_instruction": checked["reference_candidate"]["instruction"],
         "mechanical_contract_recipes": {kind: contract_text(kind) for kind in
             ("INTENT_CONTRACT", "TOOL_CONTRACT", "BOTH_CONTRACTS")}}
-    payload = iteration.advisor_payload(checked["feedback"], context, checked["history"],
+    if latest is not None:
+        context["latest_tested_candidate_instruction"] = latest["candidate_instruction"]
+        context["latest_parameter_observations"] = latest["parameter_observations"]
+    payload = iteration.advisor_payload(packet, context, history,
         version="v4", round_id=number, prompt=PROMPT)
     schema = RepairProposal.model_json_schema()
     schema["properties"]["feedback_refs"] = payload["output_schema"]["properties"]["feedback_refs"]
@@ -297,7 +322,8 @@ def freeze(*, backend_factory=None, **options):
                 continue
             write_new_json(root / "proposal.json", raw)
             try:
-                candidate = materialize(source, raw, checked["feedback"], checked["cases"], n)
+                packet = checked["diagnosis"].get("latest_development_context", {}).get("feedback", checked["feedback"])
+                candidate = materialize(source, raw, packet, checked["cases"], n)
             except ValueError:
                 write_new_json(root / "rejected.json", {"status": "REJECTED", "reason": "REPAIR_PROPOSAL_INVALID"})
                 continue
@@ -335,10 +361,11 @@ def _verify(output):
     manifest = file_manifest(output)
     for name in ("integrity.json", "comparison.json"):
         manifest.pop(name, None)
-    expected_controller = controller_ref() if meta["schema_version"] == VERSION else (
-        LEGACY_CONTROLLER_REF if meta["schema_version"] == LEGACY_VERSION else None)
-    if (manifest != store._read(output / "integrity.json")[0] or expected_controller is None
-        or meta["controller_ref"] != expected_controller or meta["trusted_code_ref"] != trusted_code_ref()
+    controllers = {VERSION: {controller_ref(), KNOWN_V3_CONTROLLER_REF, PRE_PLANNER_SNAPSHOT_V3_CONTROLLER_REF}, PRE_FEEDBACK_VERSION: {PRE_FEEDBACK_CONTROLLER_REF},
+                   LEGACY_VERSION: {LEGACY_CONTROLLER_REF}}.get(meta["schema_version"], set())
+    trusted = {trusted_code_ref(), PRE_CHAT_PROXY_TRUSTED_REF, CHAT_PROXY_TRUSTED_REF, PRE_PLANNER_SNAPSHOT_TRUSTED_REF}
+    if (manifest != store._read(output / "integrity.json")[0]
+        or meta["controller_ref"] not in controllers or meta["trusted_code_ref"] not in trusted
         or meta["automatically_adopted"] is not False or meta["reference_updated"] is not False
         or meta["holdout_evaluated"] is not False):
         raise ValueError("REPAIR_PROTOCOL_OR_ARTIFACT_CHANGED")
@@ -379,6 +406,8 @@ def load_batch(directory):
         raise ValueError("REPAIR_BATCH_REQUIRED")
     checked, source = _origin(output, meta, auth)
     _, data, ref = _read_diagnostics(Path(store.TEST_ROOT).parent / meta["diagnostic_path"])
+    if meta["schema_version"] != VERSION and data.get("schema_version") == "recorded-contract-diagnostics-v2":
+        raise ValueError("REPAIR_LATEST_FEEDBACK_REQUIRES_V3")
     diagnosis = diagnose(data)
     if ref != meta["diagnostic_ref"] or store._read(output / "diagnosis.json")[0] != diagnosis:
         raise ValueError("REPAIR_DIAGNOSIS_CHANGED")
@@ -387,7 +416,7 @@ def load_batch(directory):
         raise ValueError("REPAIR_FREEZE_HAS_PLANNER_CALL")
     if meta["schema_version"] == LEGACY_VERSION and any(c["status"] != "COMPLETED" for c in calls[:-1]):
         raise ValueError("REPAIR_LEGACY_CALL_AFTER_FAILURE")
-    if meta["schema_version"] == VERSION and any(c["status"] == "FAILED"
+    if meta["schema_version"] in {VERSION, PRE_FEEDBACK_VERSION} and any(c["status"] == "FAILED"
         and (c.get("diagnostic") or {}).get("category") not in RECOVERABLE_ADVISOR for c in calls[:-1]):
         raise ValueError("REPAIR_CALL_AFTER_TERMINAL_FAILURE")
     versions, consumed = [], set()
@@ -419,7 +448,8 @@ def load_batch(directory):
             raise ValueError("REPAIR_PROPOSAL_UNBOUND")
         raw = store._read(proposal_path)[0]
         try:
-            candidate = materialize(source, raw, checked["feedback"], checked["cases"], n)
+            packet = diagnosis.get("latest_development_context", {}).get("feedback", checked["feedback"])
+            candidate = materialize(source, raw, packet, checked["cases"], n)
         except ValueError:
             if store._read(root / "rejected.json")[0] != {"status": "REJECTED", "reason": "REPAIR_PROPOSAL_INVALID"}:
                 raise ValueError("REPAIR_REJECTION_CHANGED")

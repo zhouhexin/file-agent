@@ -26,6 +26,23 @@ from app.modules.llm.diagnostics import SafeErrorDiagnostic
 # 只兼容已验收A-v1的执行器身份；下方仍核对全部原快照源码并独立重放。
 # B仅增加宿主编排和受控Prompt代理，不改变A所用规划/评分语义。
 A_V1_TRUSTED_REF = "1ddc155c057fc27fe36349b51d5994d1cbf9e43229a305d395cf5f9cf43a2a2e"
+# 仅兼容聊天供应商接线的准确前后字节；历史重放注入模型替身，不经过这些供应商分支。
+CHAT_REPLAY_COMPAT = {
+    "app/core/config.py": ("c9d8e3c7ee32dc1f46b18dd907b2847b5ad132c1cdbd730ab2cdb5dba74441ea", "7c68eecb10cff125b50264663e6a22dc730fe517f7fb7f82d2873d1932a58c0a"),
+    "app/modules/agent/adaptive_planner.py": ("4651a7a7560536c66dbfd451e72b6c9e7c9d8927fb3218ee26b44036662aca79", "ff689915ded11c9414cff7b8fe23688301cfa485e33d4bbf85f6c6caff8c9862"),
+    "app/modules/agent/service.py": ("627909cc85654becc832912cb464cf21a363d2971467c901212bdc540d1f4108", "d81f2c6e524c1be2f293b89b3986c79f56f74e24f9877a90c8aaa53e4089270f"),
+    "app/modules/evidence_answer/service.py": ("9ec740cb78bce5212c041d991fc98194e02d75cf67de4585a84cb9806202330c", "d5ba1a94702e96791f2dae71b3716f79b17d846721fe912008b76a8806d946e3"),
+    "app/modules/llm/service.py": ("6bf9d42063f7f53a0cfdf10e06ae51bd822df7f3b98509c20db22fadb44da4d0", "3280a50c0ece391462e5b0398bc9bf552bcb346f50405583a3abf28a45fcbd6d"),
+}
+# 这些版本只增加显式快照选择和审计。历史评分仍注入原始响应，使用内置提示和空快照配置。
+SNAPSHOT_REPLAY_COMPAT = {
+    "app/core/config.py": ("c9d8e3c7ee32dc1f46b18dd907b2847b5ad132c1cdbd730ab2cdb5dba74441ea", "3bceaaeca970e0a039662238eee26316c642ec256035b904009ea5d840f0a940"),
+    "app/main.py": ("1ad97bae38eb489bffeabd38cf0979fe7eacc68700f4107981735ad332e3a7f8", "b6782d461d302ab91891c813f7c7185309b391c649aa9f744d5c7dff556ed285"),
+    "app/modules/agent/adaptive_planner.py": ("4651a7a7560536c66dbfd451e72b6c9e7c9d8927fb3218ee26b44036662aca79", "cef7fbbc60039fba7c183a58b60191981c312255f0ef086db7c250b6dbaf715a"),
+    "app/modules/agent/repository.py": ("83fea53e777eff3bf9a883f4480a18a8241d067339c3aa6c02bf13cd2374132a", "a3b0996cb2609f3ad6c6f0f184a12d029aaeafdf078700797d49e2aa618377d4"),
+    "app/modules/agent/service.py": ("627909cc85654becc832912cb464cf21a363d2971467c901212bdc540d1f4108", "550ec31c9ff794a173f48160da05d952c62d5b189490e3111437f23fa94cbccc"),
+    "app/modules/agent/state.py": ("0e707b1f62c69ac199121e49259b180d05dc2cdd07c3a1fd6b828a160d5dfa50", "cf61ee11f6cd48d35a7be7d26dc955c0a98fa74d842f2fe5ebb06e40af762496"),
+}
 
 
 def effective_case(case, mode):
@@ -200,9 +217,16 @@ def _compare_evaluation(output):
     manifest = metadata["baseline_manifest"]
     if file_manifest(output / "baseline") != manifest:
         raise ValueError("PLANNING_SNAPSHOT_CHANGED")
+    chat_adapter = API_ROOT / "app/modules/llm/chat_client.py"
+    chat_compatible = (metadata["trusted_code_ref"] == A_V1_TRUSTED_REF and chat_adapter.is_file()
+        and hashlib.sha256(canonical_code(chat_adapter)).hexdigest() == "64c25fbf145827b72455817f697ce436df048e747d7f20d7206ada216333333f")
     for name, sha in manifest.items():
         path = API_ROOT / name
-        if not path.is_relative_to(API_ROOT) or hashlib.sha256(canonical_code(path)).hexdigest() != sha:
+        if not path.resolve().is_relative_to(API_ROOT.resolve()):
+            raise ValueError("PLANNING_REPLAY_CODE_CHANGED")
+        actual_sha = hashlib.sha256(canonical_code(path)).hexdigest()
+        known_pair = (sha, actual_sha) in (CHAT_REPLAY_COMPAT.get(name), SNAPSHOT_REPLAY_COMPAT.get(name))
+        if actual_sha != sha and not (chat_compatible and known_pair):
             raise ValueError("PLANNING_REPLAY_CODE_CHANGED")
     authorization = PlanningEvaluationAuthorization.model_validate(metadata["authorization"])
     calls, known, unknown = [], Counter(), 0

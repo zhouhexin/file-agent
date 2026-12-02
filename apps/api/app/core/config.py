@@ -193,12 +193,18 @@ class Settings(BaseModel):
     llm_base_url: str = ""
     llm_chat_model: str = ""
     llm_timeout_seconds: int = DEFAULT_LLM_TIMEOUT_SECONDS
+    chat_llm_provider: Literal["openai-compatible", "codex-login"] = "openai-compatible"
+    chat_codex_model: str = ""
+    chat_codex_transport: Literal["auto", "https"] = "auto"
+    chat_codex_proxy_url: str = ""
     adaptive_planner_mode: str = DEFAULT_ADAPTIVE_PLANNER_MODE
     adaptive_planner_rollout_percent: int = DEFAULT_ADAPTIVE_PLANNER_ROLLOUT_PERCENT
     adaptive_planner_shadow_sample_percent: int = (
         DEFAULT_ADAPTIVE_PLANNER_SHADOW_SAMPLE_PERCENT
     )
     adaptive_planner_schema_version: str = DEFAULT_ADAPTIVE_PLANNER_SCHEMA_VERSION
+    adaptive_planner_snapshot_id: str = ""
+    adaptive_planner_snapshot_dir: str = "./planner-snapshots"
     llm_classification_mode: str = "rule_only"
     llm_classification_allow_free_paths: bool = False
     document_summary_enabled: bool = True
@@ -224,7 +230,10 @@ class Settings(BaseModel):
     evidence_answer_cache_enabled: bool = True
     # 旁观评估默认关闭，结果不能驱动补搜、拒答或任何文件操作。
     evidence_evaluation_mode: Literal["off", "shadow"] = "off"
+    # 独立授权：逐项写入审计并公开已确认的缺失项。
+    evidence_answer_requirement_report_enabled: bool = False
     evidence_evaluation_timeout_seconds: int = 20
+    evidence_shadow_llm_provider: Literal["openai-compatible", "codex-login"] = "openai-compatible"
     evidence_evaluation_max_input_chars: int = 48000
     evidence_evaluation_max_calls: int = 3
     evidence_evaluation_max_output_tokens: int = 3000
@@ -709,6 +718,10 @@ def get_settings() -> Settings:
         llm_base_url=os.getenv("LLM_BASE_URL", ""),
         llm_chat_model=os.getenv("LLM_CHAT_MODEL", ""),
         llm_timeout_seconds=int(os.getenv("LLM_TIMEOUT_SECONDS", str(DEFAULT_LLM_TIMEOUT_SECONDS))),
+        chat_llm_provider=os.getenv("CHAT_LLM_PROVIDER", "openai-compatible").strip().lower(),
+        chat_codex_model=os.getenv("CHAT_CODEX_MODEL", "").strip(),
+        chat_codex_transport=os.getenv("CHAT_CODEX_TRANSPORT", "auto").strip().lower(),
+        chat_codex_proxy_url=os.getenv("CHAT_CODEX_PROXY_URL", "").strip(),
         adaptive_planner_mode=_choice(
             os.getenv("ADAPTIVE_PLANNER_MODE", DEFAULT_ADAPTIVE_PLANNER_MODE),
             allowed={"legacy", "shadow", "enabled"},
@@ -731,6 +744,10 @@ def get_settings() -> Settings:
             DEFAULT_ADAPTIVE_PLANNER_SCHEMA_VERSION,
         ).strip()
         or DEFAULT_ADAPTIVE_PLANNER_SCHEMA_VERSION,
+        adaptive_planner_snapshot_id=os.getenv("ADAPTIVE_PLANNER_SNAPSHOT_ID", "").strip(),
+        adaptive_planner_snapshot_dir=resolve_configured_path(
+            os.getenv("ADAPTIVE_PLANNER_SNAPSHOT_DIR", "./planner-snapshots")
+        ),
         llm_classification_mode=_choice(
             os.getenv("LLM_CLASSIFICATION_MODE", "rule_only"),
             allowed={"rule_only", "hybrid", "review_only"},
@@ -817,10 +834,14 @@ def get_settings() -> Settings:
         ).lower()
         == "true",
         evidence_evaluation_mode=os.getenv("EVIDENCE_EVALUATION_MODE", "off").strip().lower(),
+        evidence_answer_requirement_report_enabled=os.getenv(
+            "EVIDENCE_ANSWER_REQUIREMENT_REPORT_ENABLED", "false"
+        ).strip().lower() == "true",
         evidence_evaluation_capture_plan=os.getenv("EVIDENCE_EVALUATION_CAPTURE_PLAN", "").strip(),
         evidence_evaluation_timeout_seconds=_bounded_int_env(
             "EVIDENCE_EVALUATION_TIMEOUT_SECONDS", 20, minimum=1, maximum=60,
         ),
+        evidence_shadow_llm_provider=os.getenv("EVIDENCE_SHADOW_LLM_PROVIDER", "openai-compatible").strip().lower(),
         evidence_evaluation_max_input_chars=_bounded_int_env(
             "EVIDENCE_EVALUATION_MAX_INPUT_CHARS", 48000, minimum=16000, maximum=120000,
         ),

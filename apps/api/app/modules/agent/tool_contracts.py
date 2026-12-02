@@ -11,6 +11,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.modules.evidence_answer.requirement_report import RequirementReport
+
 
 SAFE_BINDING_FIELD_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
 
@@ -169,6 +171,8 @@ class EvidenceAnswerToolOutput(GenericToolOutput):
     answer: str = ""
     references: list[dict[str, Any]] = Field(default_factory=list)
     field_table: dict[str, Any] | None = None
+    # 内部审计数据，普通任务回执只投影已确认的缺失标签。
+    requirement_report: RequirementReport | None = None
 
 
 class ManagedFileCollectionToolOutput(GenericToolOutput):

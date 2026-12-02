@@ -14,7 +14,8 @@ from app.core.config import Settings, get_settings
 from app.modules.agent.planner import PlannerOutput, PlannerStep
 from app.modules.agent.planner_contracts import PlannerDecision
 from app.modules.agent.tool_schemas import SearchToolInput
-from app.modules.llm.client import LLMResponseError, OpenAICompatibleLLMClient
+from app.modules.llm.chat_client import build_chat_llm_client
+from app.modules.llm.client import LLMResponseError
 from app.modules.retrieval.source_reference import EvidenceSourcePlanError, extract_source_reference, validate_source_search_plan
 
 
@@ -87,6 +88,25 @@ class AdaptivePlannerService:
             and self.settings.adaptive_planner_mode in {"shadow", "enabled"}
         )
         self.client = client
+        self.system_prompt = ADAPTIVE_PLANNER_SYSTEM_PROMPT
+        self.snapshot_identity: dict[str, str] | None = None
+        if self.enabled and self.settings.adaptive_planner_snapshot_id:
+            from app.modules.agent.planner_snapshot import load_planner_snapshot
+
+            snapshot = load_planner_snapshot(
+                self.settings.adaptive_planner_snapshot_dir, self.settings.adaptive_planner_snapshot_id,
+            )
+            self.system_prompt = snapshot.resolve_prompt(
+                ADAPTIVE_PLANNER_SYSTEM_PROMPT, self.settings.adaptive_planner_schema_version,
+            )
+            provider = self.settings.chat_llm_provider
+            model = self.settings.chat_codex_model if provider == "codex-login" else self.settings.llm_chat_model
+            self.snapshot_identity = {
+                "snapshot_id": snapshot.snapshot_id,
+                "prompt_ref": snapshot.prompt_ref,
+                "provider": provider,
+                "model": model,
+            }
 
     def decide(
         self,
@@ -99,14 +119,9 @@ class AdaptivePlannerService:
     ) -> PlannerDecision:
         """生成 PlannerDecision；模型响应异常统一转为可降级错误。"""
 
-        client = self.client or OpenAICompatibleLLMClient(
-            api_key=self.settings.llm_api_key,
-            base_url=self.settings.llm_base_url,
-            model=self.settings.llm_chat_model,
-            timeout_seconds=self.settings.llm_timeout_seconds,
-        )
+        client = self.client or build_chat_llm_client(self.settings)
         parsed = client.complete_json(
-            system_prompt=ADAPTIVE_PLANNER_SYSTEM_PROMPT,
+            system_prompt=self.system_prompt,
             user_payload={
                 "message": message,
                 "attachments": attachments,

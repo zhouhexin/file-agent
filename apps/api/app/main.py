@@ -60,6 +60,11 @@ async def lifespan(app: FastAPI):
 
     settings = get_settings()
     validate_classification_runtime_settings(settings)
+    if settings.adaptive_planner_snapshot_id:
+        from app.modules.agent.adaptive_planner import AdaptivePlannerService
+
+        # 启动时拒绝损坏的已选快照，避免在收到上传指令后才发现策略无法加载。
+        AdaptivePlannerService(settings=settings)
     init_database()
     cleanup_old_logs()
     # 部署启动时先校验 SkillManifest 与代码白名单交叉引用；Catalog 无效时

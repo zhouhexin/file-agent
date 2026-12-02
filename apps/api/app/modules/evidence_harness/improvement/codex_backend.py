@@ -229,9 +229,10 @@ def _consume(event, state):
 class CodexLoginTransport:
     """在可信宿主复用本机Codex登录，最多等待60秒，不接触或外发认证文件。"""
 
-    def __init__(self, spec):
+    def __init__(self, spec, *, proxy_url=None):
         """spec在实验开始时固定，两组不重新加载用户配置或自动选择模型。"""
         self.spec = dict(spec)
+        self.proxy_url = proxy_url
         self._state = _initial_state()
 
     def diagnostic_summary(self):
@@ -269,6 +270,10 @@ class CodexLoginTransport:
             source.seek(0)
             native = self.spec.get("isolation") == "WINDOWS_LOCAL_AUDIT_JOB_V1"
             child_environment = environment()
+            if self.proxy_url:
+                child_environment.update(dict.fromkeys(
+                    ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"), self.proxy_url,
+                ))
             if native:
                 from app.modules.evidence_harness.improvement import local_runtime
             process = (local_runtime.popen if native else subprocess.Popen)(command,

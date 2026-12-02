@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.orm import Session
 
 from app.db.models import (
@@ -23,6 +23,7 @@ from app.modules.agent.file_task_receipt import (
     compose_file_task_presentation,
 )
 from app.modules.agent.state import AgentRunResult
+from app.modules.evidence_answer.requirement_report import RequirementReport
 
 
 class UserTaskReceipt(BaseModel):
@@ -763,6 +764,8 @@ def _response_type(
         return "trash_restore_selection"
     if file_search_clarification_result:
         return "file_search_clarification"
+    if file_selection_result and result.selected_evidence_invocation_id and evidence_answer_result:
+        return "evidence_answer"
     if file_selection_result:
         return "file_selection"
     if evidence_answer_result:
@@ -1184,6 +1187,8 @@ def _evidence_answer_result(result: AgentRunResult) -> dict[str, Any] | None:
         output = invocation.output_json
         if invocation.tool_name != "evidence-answer" or output.get("kind") != "evidence_answer":
             continue
+        if result.selected_evidence_invocation_id and invocation.id != result.selected_evidence_invocation_id:
+            continue
         references = []
         seen_documents: set[str] = set()
         for item in output.get("references", []):
@@ -1217,14 +1222,27 @@ def _evidence_answer_result(result: AgentRunResult) -> dict[str, Any] | None:
             if not show_evidence:
                 projected["reference_indexes"] = []
             references.append(projected)
+        # 回读旧 Tool 记录时复核类型，只允许确认的缺失名称进入用户接口。
+        missing_requirements = []
+        if output.get("requirement_report") is not None:
+            try:
+                report = RequirementReport.model_validate(output["requirement_report"])
+                missing_requirements = report.missing_requirements()
+            except ValidationError:
+                pass
+        status = str(output.get("status") or "")
+        # 回执可说明只答出一部分；缺失清单不改变工具状态，避免影响规划流转。
+        if missing_requirements and status == "COMPLETED":
+            status = "PARTIAL"
         return {
             "answer_id": output.get("answer_id"),
-            "status": str(output.get("status") or ""),
+            "status": status,
             "answer": str(output.get("answer") or ""),
             "limitations": [
                 str(value) for value in output.get("limitations", []) if str(value)
             ],
             "files": references,
+            **({"missing_requirements": missing_requirements} if missing_requirements else {}),
             "cached": bool(output.get("cached", False)),
         }
     return None
@@ -1334,6 +1352,8 @@ def _safe_evidence_answer_items(value: Any) -> list[dict[str, Any]]:
 def _file_selection_result(result: AgentRunResult) -> dict[str, Any] | None:
     """投影证据回答或重命名候选选择卡，内部哈希不会进入普通接口。"""
 
+    evidence = [item for item in result.tool_invocations if item.tool_name == "evidence-answer"]
+    selected = next((item for item in evidence if item.id == result.selected_evidence_invocation_id), None)
     for invocation in result.tool_invocations:
         output = invocation.output_json
         if (
@@ -1342,6 +1362,18 @@ def _file_selection_result(result: AgentRunResult) -> dict[str, Any] | None:
             or output.get("kind") != "file_selection"
         ):
             continue
+        if result.selected_evidence_invocation_id and invocation.tool_name == "evidence-answer":
+            # 只保留与实验部分回执来自同一文件范围的最后一个选择入口。
+            if selected is None or invocation is not evidence[-1]:
+                continue
+            from app.modules.agent.evolution_delivery import grounded_document_ids
+
+            scope = set(invocation.input_json.get("document_ids") or [])
+            chosen_sources = grounded_document_ids(selected.output_json)
+            choices = {choice.get("document_id") for choice in output.get("choices", []) if isinstance(choice, dict)}
+            if not (chosen_sources and choices and choices <= scope and chosen_sources < scope
+                    and scope == set(selected.input_json.get("document_ids") or [])):
+                continue
         return {
             "clarification_id": output.get("clarification_id"),
             "message": str(output.get("message") or "请选择一个文件。"),

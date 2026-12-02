@@ -248,6 +248,7 @@ class AgentRunRepository:
             tool_plan=run.plan_json,
             tool_results=[item.output_json for item in invocation_models],
             tool_invocations=invocation_models,
+            selected_evidence_invocation_id=graph_state.get("selected_evidence_invocation_id"),
             document_results=graph_state.get("document_results", []),
             search_context={
                 "effective_conditions": graph_state.get(
@@ -286,6 +287,8 @@ def _safe_graph_state_snapshot(state: dict[str, Any]) -> dict[str, Any]:
             "planner_schema_version",
             "planner-decision-v1",
         ),
+        **({"planner_snapshot": {key: state["planner_snapshot"][key] for key in ("snapshot_id", "prompt_ref", "provider", "model")}}
+           if state.get("planner_snapshot") else {}),
         "shadow_planner_decision": state.get("shadow_planner_decision", {}),
         "decision_type": state.get("decision_type", "TOOL_PLAN"),
         "planning_round": state.get("planning_round", 0),
@@ -315,6 +318,8 @@ def _safe_graph_state_snapshot(state: dict[str, Any]) -> dict[str, Any]:
         "capability_suggestions": state.get("capability_suggestions", []),
         "tool_results": state.get("tool_results", []),
         "result_summary": state.get("result_summary", {}),
+        **({"selected_evidence_invocation_id": state["selected_evidence_invocation_id"]}
+           if state.get("selected_evidence_invocation_id") else {}),
         "document_results": state.get("document_results", []),
         "async_job_ids": state.get("async_job_ids", []),
         "changeset_id": state.get("changeset_id"),

@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 from app.modules.agent.context import AgentContextLoader
 from app.modules.agent.tool_registry import ToolRegistry
@@ -69,3 +69,4 @@ class AgentRuntimeContext:
     adaptive_planner_schema_version: str
     # 仅属于单次运行依赖，绝不可写入 AgentGraphState 或 checkpoint。
     receipt_summary_service: ReceiptSummaryServiceProtocol | None = None
+    evidence_delivery_validator: Callable[[dict, dict], bool] | None = None

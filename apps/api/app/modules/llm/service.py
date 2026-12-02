@@ -7,7 +7,8 @@ from typing import Any, Dict, List
 from pydantic import ValidationError
 
 from app.core.config import Settings, get_settings
-from app.modules.llm.client import LLMResponseError, OpenAICompatibleLLMClient
+from app.modules.llm.chat_client import ChatLLMClient, build_chat_llm_client
+from app.modules.llm.client import LLMResponseError
 from app.modules.llm.prompts import USER_INTENT_SYSTEM_PROMPT
 from app.modules.llm.schemas import UserIntentPlan
 
@@ -15,7 +16,7 @@ from app.modules.llm.schemas import UserIntentPlan
 class LLMIntentService:
     """把用户消息和文件上下文交给 LLM，返回结构化用户意图。"""
 
-    def __init__(self, settings: Settings | None = None, client: OpenAICompatibleLLMClient | None = None) -> None:
+    def __init__(self, settings: Settings | None = None, client: ChatLLMClient | None = None) -> None:
         """允许测试注入假客户端，避免单元测试访问真实模型。"""
 
         self.settings = settings or get_settings()
@@ -33,12 +34,7 @@ class LLMIntentService:
     ) -> UserIntentPlan:
         """调用 LLM 解析用户需求，可在预算内重规划时附带脱敏观察和 Catalog。"""
 
-        client = self.client or OpenAICompatibleLLMClient(
-            api_key=self.settings.llm_api_key,
-            base_url=self.settings.llm_base_url,
-            model=self.settings.llm_chat_model,
-            timeout_seconds=self.settings.llm_timeout_seconds,
-        )
+        client = self.client or build_chat_llm_client(self.settings)
         payload = {
             "message": message,
             "attachments": attachments,

@@ -28,6 +28,7 @@ class AgentGraphState(TypedDict, total=False):
     planner_mode: str
     adaptive_planner_mode: str
     planner_schema_version: str
+    planner_snapshot: Dict[str, str]
     shadow_planner_decision: Dict[str, Any]
     decision_type: str
     direct_response: Optional[str]
@@ -35,6 +36,13 @@ class AgentGraphState(TypedDict, total=False):
     planning_round: int
     tool_call_count: int
     executed_tool_signatures: List[str]
+    # 仅独立实验宿主可安排同一证据步骤的一次补查。
+    experiment_retry_signature: str | None
+    experiment_retry_used: bool
+    experiment_route: str | None
+    experiment_route_used: bool
+    experiment_review_used: bool
+    selected_evidence_invocation_id: str
     last_dispatch_results: List[Dict[str, Any]]
     last_dispatch_tool_name: Optional[str]
     last_dispatch_step_id: Optional[str]
@@ -94,6 +102,8 @@ class AgentRunResult(BaseModel):
     tool_plan: Dict[str, Any]
     tool_results: List[Dict[str, Any]]
     tool_invocations: List[ToolInvocationRecord]
+    # 实验只记录最终采用的工具调用，整条原始轨迹仍可独立复核。
+    selected_evidence_invocation_id: str | None = None
 
     document_results: List[Dict[str, Any]] = Field(default_factory=list)
     search_context: Dict[str, Any] = Field(default_factory=dict)

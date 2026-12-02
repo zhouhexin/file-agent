@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import time
+from functools import partial
 from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
 
@@ -16,6 +17,7 @@ from app.core.config import get_settings
 from app.modules.agent.context import AgentContextLoader
 from app.modules.agent.catalog import AgentCatalogService
 from app.modules.agent.adaptive_planner import AdaptivePlannerService
+from app.modules.agent.evolution_delivery import validate_current_delivery
 from app.modules.agent.graph import (
     MAX_PLANNING_ROUNDS,
     MAX_TOOL_CALLS,
@@ -29,6 +31,7 @@ from app.modules.agent.tool_registry import ToolRegistry
 from app.core.logging import log_context, log_event
 from app.modules.classification.runtime_factory import ClassificationRuntimeFactory
 from app.modules.classification.llm_judge import LLMClassificationJudge
+from app.modules.llm.chat_client import build_chat_llm_client
 from app.modules.llm.client import OpenAICompatibleLLMClient
 from app.modules.llm.document_summary import LLMDocumentSummaryService
 from app.modules.llm.receipt_summary import LLMReceiptSummaryService
@@ -110,6 +113,10 @@ class AgentRuntimeService:
                 runtime_context.adaptive_planner_schema_version
             ),
         )
+        snapshot_identity = getattr(runtime_context.adaptive_planner_service, "snapshot_identity", None)
+        if planner_mode == "llm" and runtime_context.adaptive_planner_mode != "legacy" and snapshot_identity:
+            # 在单次运行中锁定提示词版本，审计只保留身份与模型配置。
+            initial_state["planner_snapshot"] = dict(snapshot_identity)
         start = time.perf_counter()
         with log_context(agent_run_id=agent_run_id, user_id=user_id, conversation_id=conversation_id):
             log_event(
@@ -124,6 +131,7 @@ class AgentRuntimeService:
                 max_planning_rounds=MAX_PLANNING_ROUNDS,
                 max_tool_calls=MAX_TOOL_CALLS,
                 attachment_count=len(attachments or []),
+                **({"planner_snapshot": initial_state["planner_snapshot"]} if "planner_snapshot" in initial_state else {}),
             )
             try:
                 final_state = self.graph.invoke(
@@ -182,6 +190,7 @@ class AgentRuntimeService:
                     tool_plan=final_state.get("tool_plan", {}),
                     tool_results=final_state.get("tool_results", []),
                     tool_invocations=invocation_records,
+                    selected_evidence_invocation_id=final_state.get("selected_evidence_invocation_id"),
                     document_results=final_state.get("document_results", []),
                     search_context={
                         "effective_conditions": final_state.get(
@@ -248,6 +257,7 @@ class AgentRuntimeService:
             ),
             receipt_summary_service=self.receipt_summary_service
             or _build_receipt_summary_service(settings=settings),
+            evidence_delivery_validator=partial(validate_current_delivery, db) if db is not None else None,
         )
 
     def _build_initial_state(
@@ -415,13 +425,7 @@ def _build_document_summary_service(*, settings, db: Session | None) -> LLMDocum
 
     if not settings.llm_enabled or settings.chat_document_summary_provider != "llm":
         return LLMDocumentSummaryService(db=db, enabled=False)
-    client = OpenAICompatibleLLMClient(
-        api_key=settings.llm_api_key,
-        base_url=settings.llm_base_url,
-        model=settings.llm_chat_model,
-        timeout_seconds=settings.llm_timeout_seconds,
-    )
-    return LLMDocumentSummaryService(db=db, client=client, enabled=True)
+    return LLMDocumentSummaryService(db=db, client=build_chat_llm_client(settings), enabled=True)
 
 
 def _build_receipt_summary_service(*, settings) -> LLMReceiptSummaryService:
@@ -429,10 +433,4 @@ def _build_receipt_summary_service(*, settings) -> LLMReceiptSummaryService:
 
     if not settings.llm_enabled or settings.agent_receipt_summary_provider != "llm":
         return LLMReceiptSummaryService(enabled=False)
-    client = OpenAICompatibleLLMClient(
-        api_key=settings.llm_api_key,
-        base_url=settings.llm_base_url,
-        model=settings.llm_chat_model,
-        timeout_seconds=settings.llm_timeout_seconds,
-    )
-    return LLMReceiptSummaryService(client=client, enabled=True)
+    return LLMReceiptSummaryService(client=build_chat_llm_client(settings), enabled=True)

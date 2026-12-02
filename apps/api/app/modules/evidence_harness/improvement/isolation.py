@@ -18,6 +18,10 @@ API_ROOT = Path(__file__).resolve().parents[4]
 ROUTING_FILES = {"__init__.py", "runtime.py", "schemas.py", "diagnostics.py"}
 # Last pre-Windows executor. Historical results still require full independent replay.
 PRE_WINDOWS_TRUSTED_REF = "082b92debfe782cc7e3704d34fa8a8d1ee6159d98e0449ddc2550f84722c1b43"
+# 聊天加入独立代理前后的已知宿主版本，默认 Harness 传输和评分语义一致。
+PRE_CHAT_PROXY_TRUSTED_REF = "5551855476631adc46078d10691275ae7ed82baf89b412935df0bb91108deaa7"
+CHAT_PROXY_TRUSTED_REF = "0860eac7d1d11f29b1ef6f176e4a8de43d071b40da4d89a325eee9cb29bed26a"
+PRE_PLANNER_SNAPSHOT_TRUSTED_REF = "6458c830cf4fbd5a825456bfd450a3987e2640a0af17b4a4c94e9b20a7c1f755"
 
 
 def canonical_code(path):
@@ -26,7 +30,8 @@ def canonical_code(path):
 
 
 def compatible_trusted_refs():
-    return {trusted_code_ref(), PRE_WINDOWS_TRUSTED_REF}
+    return {trusted_code_ref(), PRE_WINDOWS_TRUSTED_REF, PRE_CHAT_PROXY_TRUSTED_REF,
+        CHAT_PROXY_TRUSTED_REF, PRE_PLANNER_SNAPSHOT_TRUSTED_REF}
 
 
 def trusted_code_ref():

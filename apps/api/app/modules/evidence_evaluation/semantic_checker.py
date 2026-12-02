@@ -41,6 +41,11 @@ incompatible 只在同一维度、实质不兼容时为true；同义表述、信
 reason 简短解释，不复制长篇原文、服务器路径、账号或密钥。
 """
 
+QUESTION_EXCERPT_PROMPT = """
+每条 requirement 的 text 用问题中的一段连续原话（2 至 100 字），只摘用户要问的那个要点。
+逐字保留词语、符号和顺序。不添加答案、不加入证据原文、不改写或合并不同要点。
+"""
+
 
 def _semantic_error_diagnostic(exc: Exception, *, stage: CallStage) -> SafeErrorDiagnostic:
     """优先使用客户端的白名单元数据；其余异常按当前阶段分类，不复制异常原文。"""
@@ -72,6 +77,7 @@ class SemanticChecker:
         self.max_input_chars = max_input_chars
         self.max_calls = max_calls
         self.max_output_tokens = max_output_tokens
+        self.system_prompt = SYSTEM_PROMPT
 
     def check(self, package: EvidencePackage) -> CheckResult:
         """只将每批都明确不支持的要求判缺失，截断时改为不确定。"""
@@ -125,7 +131,7 @@ class SemanticChecker:
                 calls += 1
                 stage = "LLM_REQUEST"
                 raw, usage = self.client.complete_json_with_usage(
-                    system_prompt=SYSTEM_PROMPT, user_payload=payload,
+                    system_prompt=self.system_prompt, user_payload=payload,
                     max_output_tokens=self.max_output_tokens,
                 )
                 input_tokens += usage.get("input_tokens", 0)

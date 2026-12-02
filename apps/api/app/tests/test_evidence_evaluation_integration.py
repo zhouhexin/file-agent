@@ -9,9 +9,13 @@ from sqlalchemy import event, select
 
 from app.core import config
 from app.db.models import (
-    AnswerReference, DocumentIndexRun, DocumentVersion, ManagedFile, ManagedFileRevision,
-    ManagedRoot, QAAnswer, WorkingCopy,
+    AgentRun, AnswerReference, DocumentIndexRun, DocumentVersion, ManagedFile, ManagedFileRevision,
+    ManagedRoot, Message, QAAnswer, WorkingCopy,
 )
+from app.modules.agent.evolution_delivery import validate_current_delivery
+from app.modules.agent.state import AgentRunResult, ToolInvocationRecord
+from app.modules.agent.tool_contracts import EvidenceAnswerToolOutput
+from app.modules.agent.user_receipt import build_user_task_receipt
 from app.modules.evidence_answer.schemas import EvidenceItem, EvidencePackage
 from app.modules.evidence_answer.service import EvidenceAnswerService
 from app.modules.evidence_evaluation.service import EvidenceEvaluationService
@@ -56,6 +60,25 @@ def _new_version(db, *, document_id="document-1", version_id="version-2", ready=
             tokenizer="jieba", tokenizer_version="test", config_hash="z" * 64, status="COMPLETED",
         ))
     db.flush()
+
+
+def test_evolution_delivery_rechecks_database_version_and_ownership():
+    """旧轨迹即使带真实引用，换了文件版本、用户或任务也不能被选回。"""
+    with _session() as db:
+        copy, _ = _seed(db)
+        service = EvidenceAnswerService(
+            db=db, user_id="user-1", conversation_id="conversation-1", agent_run_id="evolution-run",
+            settings=_settings(), client=FakeEvidenceClient(),
+        )
+        answer = service.answer(question="申报截止时间是什么？", document_ids=["document-1"])
+        state = {"agent_run_id": "evolution-run", "user_id": "user-1", "conversation_id": "conversation-1"}
+        assert validate_current_delivery(db, state, answer)
+        assert not validate_current_delivery(db, state | {"agent_run_id": "different-run"}, answer)
+        assert not validate_current_delivery(db, state | {"user_id": "different-user"}, answer)
+        _new_version(db)
+        copy.current_version_id = "version-2"
+        db.flush()
+        assert not validate_current_delivery(db, state, answer)
 
 
 @pytest.mark.parametrize("ready,focus,expected", [
@@ -256,6 +279,113 @@ def test_shadow_cache_hit_does_not_rerun_evaluation(tmp_path):
         assert first["answer_id"] == cached["answer_id"]
         assert cached["cached"]
         assert len(client.payloads) == 1
+
+
+@pytest.mark.parametrize("source", [False, True])
+@pytest.mark.parametrize("outcome", ["confirmed", "no_claims", "timeout", "index_partial", "source_changed"])
+def test_report_projects_only_confirmed_omissions_from_current_chat(tmp_path, source, outcome, monkeypatch):
+    """保留独立状态与引用审计，公开清单只展示本轮用户确实问过且可确认的缺失项。"""
+    with _session() as db:
+        _source(db) if source else _seed(db)
+        original_question = "申报截止时间是什么？每人费用是多少？补助对象是谁？"
+        db.add(Message(
+            id="chat-message", conversation_id="conversation-1", user_id="user-1",
+            role="user", content=original_question,
+        ))
+        db.add(AgentRun(
+            id="chat-run", conversation_id="conversation-1", user_id="user-1", message_id="chat-message",
+        ))
+        db.flush()
+        raw = response()
+        raw["requirements"][0].update(text="申报截止时间", evidence_ids=["evidence-1"])
+        raw["requirements"].extend([
+            dict(requirement_id="r2", text="每人费用", status="UNSUPPORTED", evidence_ids=[], reason="内部判断"),
+            dict(requirement_id="r3", text="补助对象", status="UNCERTAIN", evidence_ids=[], reason="内部判断"),
+            dict(requirement_id="r4", text="改写中新增的要求", status="UNSUPPORTED", evidence_ids=[], reason="内部判断"),
+        ])
+        client = FakeClient(TimeoutError("internal detail") if outcome == "timeout" else raw)
+        settings = _settings().model_copy(update={
+            "evidence_evaluation_mode": "shadow", "evidence_answer_requirement_report_enabled": True,
+            "log_dir": str(tmp_path),
+        })
+        answer_client = FakeEvidenceClient()
+        if outcome == "no_claims":
+            # 现有模型仍可拒答；可靠的缺失项应随拒答回执交付并保留 Tool 审计。
+            monkeypatch.setattr(answer_client, "complete_json", lambda **_: {
+                "claims": [], "status": "NO_EVIDENCE", "limitations": [],
+            })
+        service = EvidenceAnswerService(
+            db=db, user_id="user-1", conversation_id="conversation-1", agent_run_id="chat-run",
+            client=answer_client, evaluation_client=client, settings=settings,
+        )
+        if outcome == "index_partial":
+            method_name = "_load_source_evidence" if source else "_load_evidence"
+            loader = getattr(service, method_name)
+            monkeypatch.setattr(service, method_name, lambda **kw: (loader(**kw)[0], "PARTIAL_INDEX"))
+        if outcome == "source_changed":
+            recheck = "_source_revisions_are_still_current" if source else "_versions_are_still_active"
+            monkeypatch.setattr(service, recheck, lambda _items: False)
+
+        output = service.answer(
+            question="申报截止时间是什么？还有改写中新增的要求。", document_ids=["document-1"],
+        )
+        assert client.payloads[0]["user_payload"]["question"] == original_question
+        assert "连续原话" in client.payloads[0]["system_prompt"]
+        if outcome == "source_changed":
+            assert output["error"]["code"] == "SOURCE_CHANGED"
+            assert "requirement_report" not in output
+            return
+        if outcome != "no_claims":
+            assert output["answer"] == "申报截止时间是2026年7月31日。"
+        validated = EvidenceAnswerToolOutput.model_validate(output).model_dump(exclude_none=True)
+        run = AgentRunResult(
+            agent_run_id="chat-run", conversation_id="conversation-1", user_id="user-1",
+            message_id="chat-message", intent="EVIDENCE_ANSWER", status="COMPLETED", selected_skills=[],
+            tool_plan={}, tool_results=[], tool_invocations=[ToolInvocationRecord(
+                tool_name="evidence-answer", input_json={}, output_json=validated, status="COMPLETED",
+            )],
+        )
+        receipt = build_user_task_receipt(run)
+        assert receipt.response_type == "evidence_answer"
+        result = receipt.evidence_answer_result
+        if outcome == "no_claims":
+            assert output["status"] == "NO_EVIDENCE"
+            assert result["missing_requirements"] == ["每人费用"]
+            assert result["files"] == []
+            assert validated["requirement_report"]["requirements"][1]["status"] == "UNSUPPORTED"
+            return
+        assert result["files"][0]["filename"] == "申报通知.docx"
+        assert "requirement_report" not in result
+        assert "内部判断" not in receipt.model_dump_json()
+        audit = db.get(QAAnswer, output["answer_id"]).retrieval_trace_json["requirement_report"]
+        assert audit == output["requirement_report"]
+        if outcome == "timeout":
+            assert audit == {"status": "EVALUATION_FAILED", "requirements": []}
+        else:
+            assert [row["status"] for row in audit["requirements"]] == [
+                "SUPPORTED", "UNSUPPORTED", "UNCERTAIN", "UNSUPPORTED",
+            ]
+            assert audit["requirements"][0]["evidence_ids"] == ["evidence-1"]
+        if outcome == "confirmed":
+            assert result["missing_requirements"] == ["每人费用"]
+            assert result["status"] == "PARTIAL"
+            assert output["status"] == "COMPLETED"
+            if not source:
+                cached = service.answer(
+                    question="申报截止时间是什么？还有改写中新增的要求。", document_ids=["document-1"],
+                )
+                assert cached["cached"] and cached["requirement_report"] == audit
+                assert len(client.payloads) == 1
+                # 即使召回条目碰巧相同，索引覆盖降低也须重新判定缺失是否可以公开。
+                loader = service._load_evidence
+                monkeypatch.setattr(service, "_load_evidence", lambda **kw: (loader(**kw)[0], "PARTIAL_INDEX"))
+                incomplete = service.answer(
+                    question="申报截止时间是什么？还有改写中新增的要求。", document_ids=["document-1"],
+                )
+                assert not incomplete["cached"]
+                assert incomplete["requirement_report"]["requirements"][1]["missing_label"] is None
+        else:
+            assert "missing_requirements" not in result
 
 
 def test_shadow_database_error_does_not_block_answer(monkeypatch, tmp_path):

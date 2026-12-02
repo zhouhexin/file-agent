@@ -18,11 +18,13 @@ from typing import Any, Iterable
 
 from pydantic import ValidationError
 from sqlalchemy import func, or_
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
 from app.core.logging import log_event
 from app.db.models import (
+    AgentRun,
     AnswerReference,
     Document,
     DocumentChunk,
@@ -33,6 +35,7 @@ from app.db.models import (
     ManagedFile,
     ManagedFileRevision,
     ManagedRoot,
+    Message,
     QAAnswer,
     TrashEntry,
     UploadArchiveRecord,
@@ -45,7 +48,8 @@ from app.modules.classification.evidence_reader import (
 )
 from app.modules.file_lifecycle.shared_workspace import get_shared_workspace_id
 from app.modules.file_lifecycle.trash_lookup import ExactTrashFilenameLookupService
-from app.modules.llm.client import LLMResponseError, OpenAICompatibleLLMClient
+from app.modules.llm.chat_client import ChatLLMClient, build_chat_llm_client
+from app.modules.llm.client import LLMResponseError
 from app.modules.llm.diagnostics import SafeErrorDiagnostic, make_diagnostic
 from app.modules.retrieval.chunk_lexical_search import DocumentChunkLexicalSearchService
 from app.modules.retrieval.query_parser import FileSearchQueryParser
@@ -61,6 +65,7 @@ from app.modules.retrieval.scope_resolver import (
 from app.modules.retrieval.two_stage_search import TwoStageFileSearchService
 from app.modules.retrieval.phrase_strategy import FileSearchPhraseStrategyService
 from app.modules.evidence_answer.policy import EvidenceQuestionPolicy
+from app.modules.evidence_answer.requirement_report import RequirementReport, build_requirement_report
 from app.modules.evidence_answer.schemas import EvidenceItem, EvidencePackage, StructuredAnswer
 from app.modules.evidence_answer.claim_support import polarity_rejection_reason
 from app.modules.retrieval.explicit_sources import ExplicitSource, extract_explicit_sources
@@ -559,19 +564,27 @@ class EvidenceAnswerService:
                 message=message,
             )
 
+        report_question = self._requirement_question(
+            normalized_question, mode, normalized_response_format, policy.question_type,
+        )
         request_fingerprint = self._request_fingerprint(
             question=normalized_question,
             mode=mode,
             working_copy_rows=active_rows,
             response_format=normalized_response_format,
             fields=locked_fields,
+            report_question=report_question,
         )
         evidence_fingerprint = self._evidence_fingerprint(items)
         cached = self._read_cache(
             request_fingerprint=request_fingerprint,
             evidence_fingerprint=evidence_fingerprint,
+            index_status=index_status,
         )
         if cached is not None:
+            # 缺失判断基于整包证据。命中时仍需重查没有出现在最终引用中的版本。
+            if cached.get("requirement_report") is not None and not self._versions_are_still_active(items):
+                return self._failure("SOURCE_CHANGED", "回答生成期间文件状态发生变化，请重新查询。")
             self._log_completed(
                 event="evidence_answer.cache_hit",
                 started_at=started_at,
@@ -593,6 +606,7 @@ class EvidenceAnswerService:
             input_chars=sum(len(item.quote) for item in items),
             message="阶段五证据包构造完成",
         )
+        requirement_report = None
         try:
             package = EvidencePackage(
                 # 全文总结使用规范化任务说明，避免“总结/完整总结/覆盖章节”三种
@@ -610,8 +624,10 @@ class EvidenceAnswerService:
                 limitations=[],
                 evidence_fingerprint=evidence_fingerprint,
             )
-            self._evaluate_shadow(
+            requirement_report = self._evaluate_shadow(
                 package, question=normalized_question,
+                index_status=index_status,
+                report_question=report_question,
                 working_copy_ids=frozenset(copy.id for copy, _ in active_rows),
             )
             structured, usage = self._generate(
@@ -664,19 +680,20 @@ class EvidenceAnswerService:
                 rejected_claim_count=len(validation_warnings),
                 message="部分模型结论未通过原文支持性校验",
             )
-        if normalized_response_format != "FIELD_TABLE" and not validated:
+        has_answer = normalized_response_format == "FIELD_TABLE" or bool(validated)
+        # 如果本轮只返回缺失项，也要在模型调用后重新核对来源。
+        if (has_answer or requirement_report is not None) and not self._versions_are_still_active(items):
+            return self._failure(
+                "SOURCE_CHANGED",
+                "回答生成期间文件状态发生变化，请重新查询。",
+            )
+        if not has_answer:
             return self._no_evidence(
                 question=normalized_question,
                 mode=mode,
                 index_status=index_status,
                 message="模型没有生成可由当前原文证据支持的结论。",
-            )
-
-        # 模型调用结束后再次校验活动版本，防止回答期间文件被删除或替换。
-        if not self._versions_are_still_active(items):
-            return self._failure(
-                "SOURCE_CHANGED",
-                "回答生成期间文件状态发生变化，请重新查询。",
+                requirement_report=requirement_report,
             )
 
         if field_table is not None:
@@ -713,6 +730,7 @@ class EvidenceAnswerService:
             usage=usage,
             question_type=policy.question_type,
             field_table=field_table,
+            requirement_report=requirement_report,
         )
         self._log_completed(
             event="evidence_answer.persisted",
@@ -787,25 +805,73 @@ class EvidenceAnswerService:
         self.db.flush()
         return record.id
 
+    def _requirement_reporting_enabled(self, mode: str, response_format: str, question_type: str) -> bool:
+        """只有显式开启且进入普通原文问答时，才消费 Shadow 结果。"""
+        return (
+            self.settings.evidence_answer_requirement_report_enabled
+            and self.settings.evidence_evaluation_mode == "shadow"
+            and mode != "FULL_SUMMARY"
+            and question_type != "SUMMARY"
+            and response_format == "TEXT"
+        )
+
+    def _requirement_question(
+        self, question: str, mode: str, response_format: str, question_type: str,
+    ) -> str | None:
+        """从本轮已授权消息读取原话，Planner 改写的问题不能扩张公开缺失项。"""
+        if not self._requirement_reporting_enabled(mode, response_format, question_type):
+            return None
+        if self.agent_run_id is None:
+            return question
+        try:
+            with self.db.begin_nested():
+                return (
+                    self.db.query(Message.content)
+                    .join(AgentRun, AgentRun.message_id == Message.id)
+                    .filter(
+                        AgentRun.id == self.agent_run_id,
+                        AgentRun.conversation_id == self.conversation_id,
+                        AgentRun.user_id == self.user_id,
+                        Message.conversation_id == self.conversation_id,
+                        Message.user_id == self.user_id,
+                        Message.role == "user",
+                    )
+                    .scalar()
+                ) or None
+        except SQLAlchemyError:
+            # 原问题读取失败时照常回答，不能用改写后的问题代替用户原话。
+            return None
+
     def _evaluate_shadow(
         self, package: EvidencePackage, *, question: str,
+        index_status: str = "INDEX_PENDING",
+        report_question: str | None = None,
         working_copy_ids: frozenset[str] = frozenset(),
         revision_ids: frozenset[str] = frozenset(),
-    ) -> None:
-        """包建立后、答案生成前做旁观检查；不返回决策，不写答案或图状态。"""
+    ) -> RequirementReport | None:
+        """复用包建立后的旁观检查；仅显式开启时返回逐项审计与缺失投影。"""
         if self.settings.evidence_evaluation_mode != "shadow":
-            return
+            return None
+        report_enabled = self._requirement_reporting_enabled(
+            package.answer_mode, package.response_format, package.question_type,
+        )
+        if report_question is not None:
+            question = report_question
+            package = package.model_copy(update={"question": report_question})
         # 开关内延迟加载，off 和缓存命中路径没有额外 SQL 或模型调用。
         try:
             from app.modules.evidence_evaluation.service import (
-                EvidenceEvaluationService, build_semantic_checker, log_shadow_result,
+                EvidenceEvaluationService, log_shadow_result,
+            )
+            from app.modules.evidence_evaluation.shadow_model import (
+                build_shadow_semantic_checker, shadow_capture_config, shadow_model_fields,
             )
             from app.modules.evidence_evaluation.version_checker import (
                 AuthorizedVersionReader, VersionChecker, infer_temporal_focus,
             )
 
             from app.modules.evidence_evaluation.frozen_inputs import (
-                FrozenCapture, RecordingSemanticClient, runtime_config, write_new_json,
+                FrozenCapture, RecordingSemanticClient, write_new_json,
             )
             from datetime import datetime, timezone
             from uuid import uuid4
@@ -845,7 +911,9 @@ class EvidenceAnswerService:
                     try:
                         snapshot_path = capture.save_input(
                             package=pkg, versions=snapshots, original_question=question,
-                            temporal_focus=focus, config=runtime_config(self.settings),
+                            temporal_focus=focus, config=shadow_capture_config(
+                                self.settings, requirement_report=report_question is not None,
+                            ),
                             provenance={"agent_run_id": self.agent_run_id,
                                         "user_id": self.user_id, "conversation_id": self.conversation_id,
                                         "workspace_id": self.workspace_id,
@@ -858,7 +926,9 @@ class EvidenceAnswerService:
                     except Exception as exc:
                         capture_failed(exc, "CAPTURE_INPUT_WRITE")
                 return snapshots
-            checker = build_semantic_checker(self.settings, client=self.evaluation_client)
+            checker = build_shadow_semantic_checker(
+                self.settings, client=self.evaluation_client, requirement_report=report_question is not None,
+            )
             if capture is not None and checker.client is not None:
                 recorder = RecordingSemanticClient(checker.client)
                 checker.client = recorder
@@ -872,7 +942,9 @@ class EvidenceAnswerService:
                     write_new_json(snapshot_path / "observations" / f"{uuid4().hex}.json", {
                         "captured_at": datetime.now(timezone.utc).isoformat(),
                         "agent_run_id": self.agent_run_id, "input_sha256": snapshot_path.name,
-                        "runtime_config": runtime_config(self.settings),
+                        "runtime_config": shadow_capture_config(
+                            self.settings, requirement_report=report_question is not None,
+                        ),
                         "result": result.model_dump(mode="json"),
                         "semantic_calls": recorder.calls if recorder is not None else [],
                     })
@@ -881,7 +953,12 @@ class EvidenceAnswerService:
             log_shadow_result(
                 result, settings=self.settings, user_id=self.user_id,
                 conversation_id=self.conversation_id, agent_run_id=self.agent_run_id,
+                **shadow_model_fields(self.settings),
             )
+            if report_question is not None:
+                return build_requirement_report(result, question=report_question, index_status=index_status)
+            if report_enabled:
+                return RequirementReport(status="NOT_EVALUATED")
         except Exception as exc:
             # 配置、依赖、日志等失败也不能阻断原回答，不记录异常原文。
             try:
@@ -903,8 +980,11 @@ class EvidenceAnswerService:
                 )
             except Exception:
                 pass
+            if report_enabled:
+                return RequirementReport(status="EVALUATION_FAILED")
+        return None
 
-    def _build_client(self) -> OpenAICompatibleLLMClient | None:
+    def _build_client(self) -> ChatLLMClient | None:
         """仅在阶段五和全局 LLM 都显式启用时构造模型客户端。"""
 
         if (
@@ -913,12 +993,7 @@ class EvidenceAnswerService:
             or not self.settings.llm_enabled
         ):
             return None
-        return OpenAICompatibleLLMClient(
-            api_key=self.settings.llm_api_key,
-            base_url=self.settings.llm_base_url,
-            model=self.settings.llm_chat_model,
-            timeout_seconds=self.settings.llm_timeout_seconds,
-        )
+        return build_chat_llm_client(self.settings)
 
     def _resolve_active_working_copies(
         self, document_ids: list[str]
@@ -1250,12 +1325,14 @@ class EvidenceAnswerService:
                 message="该原始文件尚未获得能够支持回答的正文证据。",
             )
         evidence_fingerprint = self._evidence_fingerprint(items)
+        report_question = self._requirement_question(question, mode, response_format, policy.question_type)
         request_fingerprint = self._source_request_fingerprint(
             question=question,
             mode=mode,
             source_rows=source_rows,
             response_format=response_format,
             fields=list(fields or []),
+            report_question=report_question,
         )
         package = EvidencePackage(
             question=_model_question(question, mode=mode),
@@ -1268,8 +1345,10 @@ class EvidenceAnswerService:
             limitations=[],
             evidence_fingerprint=evidence_fingerprint,
         )
-        self._evaluate_shadow(
+        requirement_report = self._evaluate_shadow(
             package, question=question,
+            index_status=index_status,
+            report_question=report_question,
             revision_ids=frozenset(row[0].id for row in source_rows),
         )
         try:
@@ -1289,15 +1368,17 @@ class EvidenceAnswerService:
                 fields=list(fields or []),
             )
             warnings.extend(field_warnings)
-        if response_format != "FIELD_TABLE" and not validated:
+        has_answer = response_format == "FIELD_TABLE" or bool(validated)
+        if (has_answer or requirement_report is not None) and not self._source_revisions_are_still_current(items):
+            return self._failure("SOURCE_CHANGED", "回答生成期间原始文件状态发生变化，请重新查询。")
+        if not has_answer:
             return self._no_evidence(
                 question=question,
                 mode=mode,
                 index_status=index_status,
                 message="模型没有生成可由当前原始文件证据支持的结论。",
+                requirement_report=requirement_report,
             )
-        if not self._source_revisions_are_still_current(items):
-            return self._failure("SOURCE_CHANGED", "回答生成期间原始文件状态发生变化，请重新查询。")
         if field_table is not None:
             answer_text = self._render_field_table_answer(field_table)
             used_ids = field_used_ids
@@ -1321,6 +1402,7 @@ class EvidenceAnswerService:
             usage=usage,
             question_type=policy.question_type,
             field_table=field_table,
+            requirement_report=requirement_report,
         )
         # 回答已经保存后才入队。本轮涉及的全部源修订都由同一集合物化，单个
         # 物化失败不会影响本轮已经返回的证据结论。
@@ -2299,6 +2381,7 @@ class EvidenceAnswerService:
         usage: dict[str, Any],
         question_type: str,
         field_table: dict[str, Any] | None = None,
+        requirement_report: RequirementReport | None = None,
     ) -> QAAnswer:
         """保存回答与稳定 EvidenceSpan 引用，不保存普通 UI 不需要的重复正文。"""
 
@@ -2315,7 +2398,7 @@ class EvidenceAnswerService:
             prompt_version=self.settings.evidence_answer_prompt_version,
             schema_version=self.settings.evidence_answer_schema_version,
             provider=self.settings.evidence_answer_provider,
-            model_name=self.settings.llm_chat_model,
+            model_name=self._answer_model_name(),
             usage_json=usage,
             retrieval_trace_json={
                 "index_status": index_status,
@@ -2323,6 +2406,7 @@ class EvidenceAnswerService:
                 "limitations": limitations,
                 "question_type": question_type,
                 **({"field_table": field_table} if field_table is not None else {}),
+                **self._requirement_report_payload(requirement_report),
             },
         )
         self.db.add(record)
@@ -2347,7 +2431,7 @@ class EvidenceAnswerService:
         return record
 
     def _read_cache(
-        self, *, request_fingerprint: str, evidence_fingerprint: str
+        self, *, request_fingerprint: str, evidence_fingerprint: str, index_status: str,
     ) -> dict[str, Any] | None:
         """只复用证据指纹完全相同且引用仍属于活动当前版本的回答。"""
 
@@ -2368,6 +2452,14 @@ class EvidenceAnswerService:
             .first()
         )
         if record is None:
+            return None
+        trace = record.retrieval_trace_json or {}
+        report = trace.get("requirement_report")
+        # 索引覆盖变化或上次未能评估时，旧缺失清单不能代表这次证据。
+        if report is not None and (
+            trace.get("index_status") != index_status
+            or report.get("status") in {"NOT_EVALUATED", "EVALUATION_FAILED"}
+        ):
             return None
         refs = (
             self.db.query(AnswerReference, WorkingCopy, EvidenceSpan)
@@ -2403,7 +2495,7 @@ class EvidenceAnswerService:
         if any(item.working_copy_id is None for item in items):
             if not self._source_revisions_are_still_current(items):
                 return None
-        limitations = list((record.retrieval_trace_json or {}).get("limitations") or [])
+        limitations = list(trace.get("limitations") or [])
         return self._public_payload(record=record, items=items, limitations=limitations, cached=True)
 
     def _public_payload(
@@ -2511,8 +2603,23 @@ class EvidenceAnswerService:
             "limitations": limitations,
             "references": list(cards.values()),
             "field_table": (record.retrieval_trace_json or {}).get("field_table"),
+            **({
+                "requirement_report": record.retrieval_trace_json["requirement_report"]
+            } if (record.retrieval_trace_json or {}).get("requirement_report") is not None else {}),
             "cached": cached,
         }
+
+    @staticmethod
+    def _requirement_report_payload(report: RequirementReport | None) -> dict[str, Any]:
+        """审计沿 Tool 输出和回答轨迹保存，由用户回执另行做安全投影。"""
+        return {"requirement_report": report.model_dump(mode="json")} if report is not None else {}
+
+    def _answer_model_name(self) -> str:
+        """记录实际配置的聊天模型，并隔离 API 与 Codex 的回答缓存。"""
+
+        if self.settings.chat_llm_provider == "codex-login":
+            return f"codex-login:{self.settings.chat_codex_model}"
+        return self.settings.llm_chat_model
 
     def _request_fingerprint(
         self,
@@ -2522,6 +2629,7 @@ class EvidenceAnswerService:
         working_copy_rows: list[tuple[WorkingCopy, DocumentVersion]],
         response_format: str = "TEXT",
         fields: list[dict[str, Any]] | None = None,
+        report_question: str | None = None,
     ) -> str:
         """计算包含问题、回答模式和当前内容版本的请求指纹。"""
 
@@ -2544,8 +2652,11 @@ class EvidenceAnswerService:
             ),
             "prompt": self.settings.evidence_answer_prompt_version,
             "schema": self.settings.evidence_answer_schema_version,
-            "model": self.settings.llm_chat_model,
+            "model": self._answer_model_name(),
         }
+        if report_question is not None:
+            # 关闭报告的既有缓存不包含逐项判断，不能用来跳过本次评估。
+            payload["requirement_report"] = ["question-excerpt-v1", report_question]
         return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
     def _source_request_fingerprint(
@@ -2556,6 +2667,7 @@ class EvidenceAnswerService:
         source_rows: list[tuple[ManagedFileRevision, ManagedFile, ManagedRoot, DocumentVersion]],
         response_format: str = "TEXT",
         fields: list[dict[str, Any]] | None = None,
+        report_question: str | None = None,
     ) -> str:
         """为源侧证据回答构造仅依赖当前修订的缓存失效指纹。"""
 
@@ -2570,8 +2682,10 @@ class EvidenceAnswerService:
             "revisions": sorted((revision.id, revision.content_sha256, version.id) for revision, _file, _root, version in source_rows),
             "prompt": self.settings.evidence_answer_prompt_version,
             "schema": self.settings.evidence_answer_schema_version,
-            "model": self.settings.llm_chat_model,
+            "model": self._answer_model_name(),
         }
+        if report_question is not None:
+            payload["requirement_report"] = ["question-excerpt-v1", report_question]
         return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
     @staticmethod
@@ -2694,7 +2808,8 @@ class EvidenceAnswerService:
         )
 
     def _no_evidence(
-        self, *, question: str, mode: str, index_status: str, message: str
+        self, *, question: str, mode: str, index_status: str, message: str,
+        requirement_report: RequirementReport | None = None,
     ) -> dict[str, Any]:
         """返回明确无依据状态，不调用模型、不伪造引用。"""
 
@@ -2709,6 +2824,7 @@ class EvidenceAnswerService:
             "index_status": index_status,
             "question": question,
             "answer_mode": mode,
+            **self._requirement_report_payload(requirement_report),
         }
 
     @staticmethod

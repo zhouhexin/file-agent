@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict, List
@@ -21,7 +22,14 @@ from app.modules.agent.binding_resolver import (
     ToolBindingError,
     ToolResultBindingResolver,
 )
+from app.modules.agent.evolution_policy import (
+    choose_after_search, choose_coverage_review, choose_flow_action, choose_incomplete_requery,
+    choose_preserved_read_scope, experiment_active,
+    observe_evidence, policy_enabled,
+)
+from app.modules.agent.evolution_delivery import grounded_document_ids, select_grounded_delivery
 from app.modules.agent.planner import (
+    _workspace_evidence_discovery_plan,
     build_structured_image_extraction_plan,
     build_workspace_evidence_followup_plan,
     build_workspace_spreadsheet_followup_plan,
@@ -44,9 +52,13 @@ from app.modules.agent.state import AgentGraphState, ToolInvocationRecord
 from app.modules.agent.tool_contracts import ExecutionObservation, ToolOutputValidationError
 from app.modules.agent.tool_registry import UnknownToolError
 from app.modules.agent.tool_schemas import ToolInputValidationError
+from app.modules.chunks.tokenizer import ChineseLexicalTokenizer
 from app.modules.classification.result_builder import build_document_results_from_extraction_results
 from app.modules.llm.client import LLMResponseError
-from app.modules.retrieval.source_reference import EvidenceSourcePlanError
+from app.modules.retrieval.source_reference import EvidenceSourcePlanError, extract_source_reference
+from app.modules.retrieval.semantic_plan import FileSearchSemanticPlan, SearchPhraseConstraint, build_deterministic_semantic_plan
+from app.modules.retrieval.query_parser import FileSearchQueryParser
+from app.modules.retrieval.scope_resolver import FileSearchScopeResolver
 # 两个表格结果格式化器，用于最终 response 阶段生成自然语言回复。
 from app.modules.spreadsheet_analysis.formatter import format_spreadsheet_analysis_response
 from app.modules.spreadsheet_analysis.profiler import SUPPORTED_SPREADSHEET_SUFFIXES
@@ -55,6 +67,11 @@ from app.modules.spreadsheet_workbench.formatter import format_spreadsheet_workb
 
 MAX_PLANNING_ROUNDS = 3
 MAX_TOOL_CALLS = 5
+_EVIDENCE_ROUTE_INTENTS = {"EVIDENCE_ANSWER", "EVIDENCE_DISCOVERY", "ANSWER_QUESTION_FROM_FILES"}
+_EVIDENCE_REVIEW_INSTRUCTIONS = {
+    "review_source_coverage": "\n核查方式：按已指定的每份文件分别核对原问题的日期、对象、数字和原文；分清文件和年份。",
+    "review_missing_points": "\n核查方式：逐项核对原问题要求，区分原文明确支持、确认缺失和暂不能确认。",
+}
 
 
 # 构建 LangGraph 主流程
@@ -244,7 +261,26 @@ def planning(state: AgentGraphState, runtime: Runtime[AgentRuntimeContext]) -> D
     planning_round = int(state.get("planning_round", 0)) + 1
     planning_attachments = _planning_attachments(state)
     shadow_planner_decision: Dict[str, Any] = {}
-    verified_followup = _verified_workspace_followup_plan(state)
+    experiment_route = state.get("experiment_route") if experiment_active() else None
+    if (
+        not experiment_route and experiment_active()
+        and (state.get("user_intent_plan") or {}).get("source") in {"experiment_evidence_route", "experiment_anchored_source"}
+        and state.get("intent") == "EVIDENCE_DISCOVERY"
+    ):
+        # 补搜成功后只使用该轮的新严格命中，避免混入旧检索范围。
+        experiment_route = "READ_MATCHES"
+    if experiment_route:
+        experiment_plan = _experiment_evidence_plan(state, experiment_route)
+        if experiment_plan is not None:
+            log_event("agent.planning.final_tool_plan", status="COMPLETED",
+                      intent=experiment_plan.intent, tool_name=experiment_plan.steps[0].tool_name)
+            return {
+                **_planner_state_update(plan=experiment_plan, user_intent_plan={"source":
+                    "experiment_anchored_source" if experiment_route == "SOURCE_ANCHORS" else "experiment_evidence_route"},
+                    planning_round=planning_round),
+                "experiment_route": None,
+            }
+    verified_followup = None if experiment_route else _verified_workspace_followup_plan(state)
     if verified_followup is not None:
         # 第二阶段范围只能来自 hybrid-search 的脱敏后端观察。这里固定安全链路，
         # 避免 LLM 网关或 schema 异常把已找到的证据候选重新退回“请提供文件名”。
@@ -349,6 +385,9 @@ def planning(state: AgentGraphState, runtime: Runtime[AgentRuntimeContext]) -> D
                 error_code=exc.__class__.__name__,
                 message=str(exc),
             )
+            recovery = _experimental_source_recovery(state, runtime, planning_round, exc)
+            if recovery is not None:
+                return recovery
             if (
                 runtime.context.adaptive_planner_mode == "enabled"
                 and state.get("observation")
@@ -385,6 +424,8 @@ def planning(state: AgentGraphState, runtime: Runtime[AgentRuntimeContext]) -> D
         catalog_snapshot=runtime.context.catalog_snapshot,
         attachments=planning_attachments,
     )
+    if policy_enabled("preserve_read_scope") or policy_enabled("preserve_selected_scope"):
+        plan = _preserve_evidence_scope_for_replan(state, plan, runtime, planning_round)
     log_event(
         "agent.planning.final_tool_plan",
         status="COMPLETED",
@@ -822,6 +863,265 @@ def _verified_workspace_followup_plan(state: AgentGraphState):
     )
 
 
+def _explicit_route_source(message: str) -> str | None:
+    """沿用明确来源语法，允许前面有一句时间范围说明。"""
+    first, split, rest = message.partition("。")
+    return extract_source_reference(message) or (
+        extract_source_reference(rest) if split and first.startswith("以下仅核对") else None
+    )
+
+
+def _experimental_source_recovery(state, runtime, planning_round, exc):
+    """首轮模型失败时只允许对明确点名的原始来源执行现有只读检索。"""
+    if (not policy_enabled("recover_source_search") or planning_round != 1 or state.get("attachments")
+        or state.get("observation") or state.get("tool_invocations") or state.get("operation_plan_id")
+        or state.get("waiting_for_confirmation") or state.get("async_job_ids")
+        or not {"hybrid-search", "evidence-answer"} <= set(runtime.context.catalog_snapshot.get("enabled_tool_names", []))):
+        return None
+    category = getattr(getattr(exc, "diagnostic", None), "category", None)
+    allowed = {"PROVIDER_ERROR", "RESPONSE_FORMAT_INVALID", "TIMEOUT"}
+    question = str(state.get("message") or "")
+    source = _explicit_route_source(question)
+    if category not in allowed or not source or not choose_flow_action("recover_source_search", {
+        "provider_error": category == "PROVIDER_ERROR", "response_invalid": category == "RESPONSE_FORMAT_INVALID",
+        "timed_out": category == "TIMEOUT",
+    }):
+        return None
+    plan = _workspace_evidence_discovery_plan(user_goal=question, question=question, answer_mode="FOCUSED", search_query=source)
+    log_event("harness.runtime_policy.applied", status="COMPLETED", recovered_source_search=True)
+    return _planner_state_update(plan=plan, user_intent_plan={"source": "experiment_anchored_source"}, planning_round=planning_round)
+
+
+def _source_anchor_plan(source):
+    """仅按原话连续主题生成两个必需锚点，日期和文号仍由原查询提供。"""
+    cleaned = FileSearchQueryParser(tokenizer=None).parse(source).cleaned
+    text = re.sub(r"(?:通知|文件|报告|办法|材料)$", "", str(cleaned).strip())
+    if not re.fullmatch(r"[\u3400-\u9fff]{8,60}", text):
+        return None
+    boundaries, offset = [], 0
+    for token in ChineseLexicalTokenizer().tokenize(text):
+        start = text.find(token, offset)
+        if start < 0:
+            continue
+        offset = start + len(token)
+        if max(3, len(text) - 30) <= offset <= min(30, len(text) - 3):
+            boundaries.append(offset)
+    if not boundaries:
+        return None
+    middle = min(boundaries, key=lambda offset: abs(2 * offset - len(text)))
+    return FileSearchSemanticPlan(core_topics=[SearchPhraseConstraint(phrase=part)
+                                               for part in (text[:middle], text[middle:])])
+
+
+def _preserve_evidence_scope_for_replan(state, plan, runtime, planning_round):
+    """让候选约束同一显式来源的后续正文计划，文件只来自本轮已验证的引用。"""
+    invocations = state.get("tool_invocations", [])
+    if (
+        planning_round <= 1 or planning_round > MAX_PLANNING_ROUNDS
+        or state.get("tool_call_count", 0) >= MAX_TOOL_CALLS or len(plan.steps) != 1
+        or plan.intent not in _EVIDENCE_ROUTE_INTENTS or state.get("intent") not in _EVIDENCE_ROUTE_INTENTS
+        or state.get("waiting_for_confirmation") or state.get("operation_plan_id") or state.get("async_job_ids")
+        or not invocations or invocations[-1].get("tool_name") != "evidence-answer"
+        or "evidence-answer" not in runtime.context.catalog_snapshot.get("enabled_tool_names", [])
+    ):
+        return plan
+    step = plan.steps[0]
+    if (
+        step.tool_name != "evidence-answer" or step.requires_confirmation or step.bindings
+        or plan.confirmation_policy.get("operation_plan_required")
+        or step.input.get("document_ids") or step.input.get("document_selection_clarification_id")
+        or step.input.get("response_format", "TEXT") != "TEXT" or step.input.get("answer_mode") == "FULL_SUMMARY"
+    ):
+        return plan
+    prior_input, prior = invocations[-1]["input_json"], invocations[-1]["output_json"]
+    scope = prior_input.get("document_ids") or []
+    if not scope or any(item.get("output_json", {}).get("kind") == "file_selection" for item in invocations):
+        return plan
+    declared = set(plan.slots.get("document_ids") or [])
+    locked = {item["document_id"] for item in state.get("attachments", []) if item.get("document_id")}
+    cited = grounded_document_ids(prior)
+    if (
+        prior_input.get("document_selection_clarification_id")
+        or (declared and declared != set(scope))
+        or prior_input.get("response_format", "TEXT") != "TEXT" or prior.get("field_table") is not None
+        or prior.get("kind") != "evidence_answer" or prior.get("ok") is not True
+        or prior.get("status") not in {"COMPLETED", "PARTIAL"} or not prior.get("answer_id") or not prior.get("answer")
+        or not cited or not cited <= set(scope)
+    ):
+        return plan
+    if locked:
+        if not policy_enabled("preserve_selected_scope") or len(locked) < 2 or set(scope) != locked:
+            return plan
+    else:
+        source = _explicit_route_source(state.get("message") or "")
+        if (not policy_enabled("preserve_read_scope") or len(scope) != 1 or declared
+            or not source or source != _explicit_route_source(prior_input.get("question") or "")
+            or source != _explicit_route_source(step.input.get("question") or "")):
+            return plan
+    proposed = {**step.input, "document_ids": scope}
+    if locked:
+        # 带回用户整组文件时同时恢复原请求，避免 Planner 改写后的问题意外挑错文件。
+        if not state.get("message"):
+            return plan
+        proposed["question"] = state["message"]
+    canonical = _canonical_tool_input(registry=runtime.context.registry, tool_name=step.tool_name, tool_input=proposed)
+    if _tool_call_signature(tool_name=step.tool_name, tool_input=canonical) in state.get("executed_tool_signatures", []):
+        # 防止候选将后续计划变成重复调用，已有专门的受控重试入口。
+        return plan
+    validate_current = runtime.context.evidence_delivery_validator
+    if validate_current is None or not validate_current(state, prior):
+        return plan
+    if locked:
+        if not choose_flow_action("preserve_selected_scope", {"requested_documents": len(scope),
+                "prior_cited_documents": len(cited), "planning_round": planning_round}):
+            return plan
+        log_event("harness.runtime_policy.applied", status="COMPLETED", preserved_selected_scope=True)
+    elif not choose_preserved_read_scope(prior=prior, prior_input=prior_input, planning_round=planning_round):
+        return plan
+    return plan.model_copy(update={"steps": [step.model_copy(update={"input": proposed})],
+                                   "slots": {**plan.slots, "document_ids": scope}})
+
+
+def _experiment_evidence_plan(state, route):
+    """只构造原有白名单检索和正文回答步骤，正文问题始终来自本轮用户。"""
+    if state.get("intent") not in _EVIDENCE_ROUTE_INTENTS:
+        return None
+    question = str(state.get("message") or "")
+    if route in {"SOURCE_REQUERY", "INCOMPLETE_SOURCE_REQUERY", "SOURCE_ANCHORS"}:
+        if source := _explicit_route_source(question):
+            return _workspace_evidence_discovery_plan(
+                user_goal=question, question=question, answer_mode="FOCUSED", search_query=source,
+                semantic_plan=_source_anchor_plan(source) if route == "SOURCE_ANCHORS" else None,
+            )
+    elif route in _EVIDENCE_REVIEW_INSTRUCTIONS:
+        scope = state["tool_invocations"][-1]["input_json"]["document_ids"]
+        return build_workspace_evidence_followup_plan(user_goal=question, document_ids=scope,
+            question=question + _EVIDENCE_REVIEW_INSTRUCTIONS[route])
+    elif route == "READ_MATCHES":
+        document_ids = list(dict.fromkeys(
+            document_id
+            for item in (state.get("observation") or {}).get("results", [])
+            if item.get("tool_name") == "hybrid-search" and item.get("result_status") == "MATCHED"
+            and item.get("index_status") == "READY"
+            for document_id in item.get("document_ids", [])
+        ))
+        if document_ids:
+            return build_workspace_evidence_followup_plan(
+                user_goal=question, question=question, document_ids=document_ids,
+            )
+    return None
+
+
+def _experiment_search_route(state, observation_items, runtime):
+    """仅开放既有正文意图的严格命中转接和一次有来源依据的零结果补查。"""
+    if (
+        state.get("experiment_route_used")
+        or state.get("intent") not in _EVIDENCE_ROUTE_INTENTS
+        or state.get("operation_plan_id") or state.get("async_job_ids")
+        or state.get("current_step_index", 0) < len((state.get("tool_plan") or {}).get("steps", []))
+        or len(observation_items) != 1
+    ):
+        return None
+    item = observation_items[0]
+    tools = set(runtime.context.catalog_snapshot.get("enabled_tool_names", []))
+    bound = {attachment.get("document_id") for attachment in state.get("attachments", []) if attachment.get("document_id")}
+    hits = set(item["document_ids"])
+    strict_hits = len(hits) if (
+        item["result_status"] == "MATCHED" and item["index_status"] == "READY"
+        and (not bound or hits == bound)
+    ) else 0
+    source = _explicit_route_source(str(state.get("message") or ""))
+    room_for_requery = (
+        bool(source) and not bound and {"hybrid-search", "evidence-answer"} <= tools
+        and int(state.get("planning_round", 0)) + 1 < MAX_PLANNING_ROUNDS
+        and int(state.get("tool_call_count", 0)) + 1 < MAX_TOOL_CALLS
+    )
+    used_queries = {str(attempt.get("query") or "").strip() for attempt in state.get("search_attempts", [])}
+    used_queries.add(str(item.get("query") or "").strip())
+    source_requery = (
+        room_for_requery and source not in used_queries
+        and item["result_status"] in {"ZERO_RESULTS", "NO_MATCHING_EVIDENCE"}
+        and item["index_status"] == "READY"
+    )
+    read_matches = strict_hits and "evidence-answer" in tools and state.get("intent") != "EVIDENCE_DISCOVERY"
+    search_attempts = len(state.get("search_attempts", [])) + 1
+    if (policy_enabled("requery_source_anchors") and room_for_requery and not hits and not item.get("result_count")
+        and item["result_status"] in {"ZERO_RESULTS", "NO_MATCHING_EVIDENCE", "INDEX_FAILED"}):
+        stats = _eligible_incomplete_requery(state, source, runtime, anchored=True)
+        if stats and choose_flow_action("requery_source_anchors", {"search_attempts": search_attempts,
+            "ready_files": stats["ready_file_count"], "index_failed": item["index_status"] == "INDEX_FAILED"}):
+            log_event("harness.runtime_policy.applied", status="COMPLETED", requeried_source_anchors=True)
+            return "SOURCE_ANCHORS"
+    if policy_enabled("route") and (read_matches or source_requery) and choose_after_search(
+        strict_hits=strict_hits, source_requery_available=source_requery,
+        search_attempts=search_attempts,
+    ):
+        return "READ_MATCHES" if read_matches else "SOURCE_REQUERY"
+    if (
+        policy_enabled("requery_incomplete") and room_for_requery and not hits and not item.get("result_count")
+        and (item["result_status"], item["index_status"]) in {
+            ("INDEX_FAILED", "INDEX_FAILED"), ("ZERO_RESULTS", "PARTIAL_INDEX"),
+        }
+    ):
+        stats = _eligible_incomplete_requery(state, source, runtime)
+        if stats and choose_incomplete_requery(
+            ready_files=stats["ready_file_count"], failed_files=stats.get("failed_file_count", 0),
+            search_attempts=search_attempts, index_failed=item["index_status"] == "INDEX_FAILED",
+        ):
+            return "INCOMPLETE_SOURCE_REQUERY"
+    return None
+
+
+def _eligible_incomplete_requery(state, source, runtime, *, anchored=False):
+    """只在部分文件可读时换用来源原话重搜，保留原会话与明确范围。"""
+    invocations = state.get("tool_invocations", [])
+    if not invocations or invocations[-1].get("tool_name") != "hybrid-search":
+        return None
+    previous = invocations[-1]["input_json"]
+    previous_scope = (previous.get("semantic_plan") or {}).get("scope") or {}
+    if (
+        previous.get("document_ids") or previous.get("clarification_id")
+        or previous.get("match_mode", "AUTO") != "AUTO"
+        or previous_scope.get("organization_level", "ANY") != "ANY"
+        or previous_scope.get("organization_terms")
+        or any(item.get("condition_type") in {"scope", "time", "file_type"}
+               for item in previous.get("interpreted_conditions") or [])
+    ):
+        return None
+    previous_query = str(previous.get("query") or "")
+    scope_resolver = FileSearchScopeResolver()
+    parser = FileSearchQueryParser(tokenizer=None)
+    parsed_previous, parsed_source = parser.parse(previous_query), parser.parse(source)
+    if (
+        scope_resolver.resolve(query=previous_query).scope_mode != scope_resolver.resolve(query=source).scope_mode
+        or any(getattr(parsed_previous, key) is not None and getattr(parsed_previous, key) != getattr(parsed_source, key)
+               for key in ("year", "month", "relative_year", "doc_number"))
+    ):
+        return None
+    output = invocations[-1]["output_json"]
+    stats = output.get("search_completeness") or {}
+    if (
+        output.get("results") or output.get("query_corrections")
+        or stats.get("status") not in ({"PARTIAL", "COMPLETE"} if anchored else {"PARTIAL"})
+        or not stats.get("ready_file_count") or stats.get("pending_file_count")
+        or (anchored and (stats.get("candidate_limit_reached") or output.get("search_clarification")))
+    ):
+        return None
+    new_semantic = _source_anchor_plan(source) if anchored else build_deterministic_semantic_plan(source)
+    if anchored and new_semantic is None:
+        return None
+    proposed = _canonical_tool_input(
+        registry=runtime.context.registry, tool_name="hybrid-search",
+        tool_input={"query": source, "document_ids": [],
+                    **({"semantic_plan": new_semantic.model_dump()} if new_semantic is not None else {})},
+    )
+    previous = _canonical_tool_input(registry=runtime.context.registry, tool_name="hybrid-search", tool_input=previous)
+    signature = _tool_call_signature(tool_name="hybrid-search", tool_input=proposed)
+    if proposed == previous or signature in state.get("executed_tool_signatures", []):
+        return None
+    return stats
+
+
 def _planning_attachments(state: AgentGraphState) -> List[Dict[str, Any]]:
     """把附件 ID 与后端已校验的文档元数据合并，仅供本次 Planning 使用。
 
@@ -1239,7 +1539,11 @@ def tool_dispatch(state: AgentGraphState, runtime: Runtime[AgentRuntimeContext])
                     message=message,
                 )
                 errors.append(code)
-            elif signature in executed_signatures:
+            elif signature in executed_signatures and not (
+                experiment_active()
+                and step["tool_name"] == "evidence-answer"
+                and state.get("experiment_retry_signature") == signature
+            ):
                 invocation = _dispatch_rejection_invocation(
                     step=step,
                     tool_input=tool_input,
@@ -1321,6 +1625,7 @@ def tool_dispatch(state: AgentGraphState, runtime: Runtime[AgentRuntimeContext])
         "last_dispatch_step_id": step_id,
         "tool_call_count": tool_call_count,
         "executed_tool_signatures": executed_signatures,
+        **({"experiment_retry_signature": None} if state.get("experiment_retry_signature") else {}),
         "errors": errors,
         "changeset_id": changeset_id,
         "operation_plan_id": operation_plan_id,
@@ -1602,6 +1907,50 @@ def observe_tool_result(
         and int(state.get("planning_round", 0)) < MAX_PLANNING_ROUNDS
         and int(state.get("tool_call_count", 0)) < MAX_TOOL_CALLS
     )
+    anchored_search = (state.get("user_intent_plan") or {}).get("source") == "experiment_anchored_source"
+    if anchored_search and tool_name == "hybrid-search":
+        # 新锚点只允许唯一的严格命中进入自动正文；空结果和歧义仍交付原搜索回执。
+        can_replan = can_replan and len(observation_items) == 1 and (
+            observation_items[0].get("result_status") == "MATCHED"
+            and observation_items[0].get("index_status") == "READY"
+            and observation_items[0].get("result_count") == 1
+            and len(observation_items[0].get("document_ids", [])) == 1
+        )
+    experiment_observation = {}
+    retry_update = {}
+    if (
+        tool_name == "hybrid-search" and not (
+            has_failed_result or has_waiting_result or has_user_decision or has_pending_confirmation
+        )
+        and int(state.get("planning_round", 0)) < MAX_PLANNING_ROUNDS
+        and int(state.get("tool_call_count", 0)) < MAX_TOOL_CALLS
+        and not anchored_search
+        and (policy_enabled("route") or policy_enabled("requery_incomplete") or policy_enabled("requery_source_anchors"))
+    ):
+        route = _experiment_search_route(state, observation_items, runtime)
+        if route:
+            retry_update = {"experiment_route": route, "experiment_route_used": True}
+            can_replan = True
+    if experiment_active() and tool_name == "evidence-answer":
+        retry_signature = None
+        if not (has_waiting_result or has_user_decision or has_pending_confirmation or has_failed_result):
+            retry_signature = _eligible_evidence_retry(state, runtime)
+        stop_replan, retry, experiment_observation = observe_evidence(
+            state, allow_replan=can_replan, allow_retry=retry_signature is not None,
+        )
+        can_replan = can_replan and not (stop_replan or retry)
+        if retry:
+            # 重走完全相同的受控步骤。宿主只放行匹配签名的一次调用，模型不能改参数。
+            retry_update = {
+                "current_step_index": int(state["current_step_index"]) - 1,
+                "experiment_retry_signature": retry_signature,
+                "experiment_retry_used": True,
+            }
+        elif not (stop_replan or has_waiting_result or has_user_decision or has_pending_confirmation or has_failed_result):
+            review = _eligible_coverage_review(state, runtime, retry_available=retry_signature is not None)
+            if review:
+                retry_update = {"experiment_route": review, "experiment_review_used": True}
+                can_replan = True
     search_attempts = list(state.get("search_attempts", []))
     observed_document_ids = list(state.get("observed_document_ids", []))
     effective_conditions = list(state.get("effective_conditions", []))
@@ -1640,13 +1989,79 @@ def observe_tool_result(
                 MAX_TOOL_CALLS - int(state.get("tool_call_count", 0)),
             ),
             "results": observation_items,
+            **experiment_observation,
         },
         "search_attempts": search_attempts[-MAX_PLANNING_ROUNDS:],
         "effective_conditions": effective_conditions,
         "observed_document_ids": observed_document_ids[:50],
         "replan_requested": can_replan,
+        **retry_update,
         "status": "PLANNING" if can_replan else "SUMMARIZING",
     }
+
+
+def _eligible_evidence_retry(state, runtime):
+    """仅允许末步正文回答在已有稳定文件范围内追加一次审计补查。"""
+    steps = state.get("tool_plan", {}).get("steps", [])
+    attempts = state.get("tool_invocations", [])
+    if (
+        state.get("experiment_retry_used") or state.get("operation_plan_id")
+        or int(state.get("tool_call_count", 0)) >= MAX_TOOL_CALLS
+        or not steps or state.get("current_step_index") != len(steps) or not attempts
+    ):
+        return None
+    invocation = attempts[-1]
+    inputs, output = invocation.get("input_json") or {}, invocation.get("output_json") or {}
+    step = steps[-1]
+    if (
+        step.get("tool_name") != "evidence-answer" or step.get("requires_confirmation")
+        or step.get("step_id") != state.get("last_dispatch_step_id")
+        or invocation.get("tool_name") != "evidence-answer"
+        or not inputs.get("document_ids") or inputs.get("response_format", "TEXT") != "TEXT"
+        or inputs.get("answer_mode") == "FULL_SUMMARY"
+        or output.get("status") not in {"PARTIAL", "NO_EVIDENCE"}
+        or not (output.get("references") or output.get("requirement_report"))
+    ):
+        return None
+    canonical = _canonical_tool_input(registry=runtime.context.registry, tool_name="evidence-answer", tool_input=inputs)
+    signature = _tool_call_signature(tool_name="evidence-answer", tool_input=canonical)
+    return signature if signature in state.get("executed_tool_signatures", []) else None
+
+
+def _eligible_coverage_review(state, runtime, *, retry_available):
+    """同一受权正文任务最多增加一次细查，始终通过现有工具与输入校验。"""
+    if (not any(policy_enabled(rule) for rule in _EVIDENCE_REVIEW_INSTRUCTIONS)
+        or state.get("experiment_review_used") or state.get("intent") not in _EVIDENCE_ROUTE_INTENTS
+        or state.get("operation_plan_id") or state.get("async_job_ids")
+        or int(state.get("planning_round", 0)) >= MAX_PLANNING_ROUNDS
+        or int(state.get("tool_call_count", 0)) >= MAX_TOOL_CALLS
+        or state.get("current_step_index") != len((state.get("tool_plan") or {}).get("steps", []))
+        or "evidence-answer" not in runtime.context.catalog_snapshot.get("enabled_tool_names", [])):
+        return None
+    invocations = state.get("tool_invocations", [])
+    if not invocations or invocations[-1].get("tool_name") != "evidence-answer":
+        return None
+    inputs, output = invocations[-1]["input_json"], invocations[-1]["output_json"]
+    locked = {item["document_id"] for item in state.get("attachments", []) if item.get("document_id")}
+    requested = set(inputs.get("document_ids") or [])
+    question = str(state.get("message") or "")
+    if (not requested or not question or (locked and requested != locked)
+        or inputs.get("document_selection_clarification_id") or inputs.get("response_format", "TEXT") != "TEXT"
+        or inputs.get("answer_mode") == "FULL_SUMMARY" or output.get("kind") != "evidence_answer"
+        or output.get("ok") is not True or output.get("status") not in {"PARTIAL", "NO_EVIDENCE"}
+        or any(item.get("output_json", {}).get("kind") == "file_selection" for item in invocations)):
+        return None
+    if not locked:
+        source = _explicit_route_source(question)
+        validate_current = runtime.context.evidence_delivery_validator
+        if (not source or source != _explicit_route_source(inputs.get("question") or "") or len(requested) != 1
+            or grounded_document_ids(output) != requested or validate_current is None or not validate_current(state, output)):
+            return None
+    rule = choose_coverage_review(state, output, inputs, retry_available=retry_available)
+    if not rule or len(question + _EVIDENCE_REVIEW_INSTRUCTIONS[rule]) > 4000:
+        return None
+    log_event("harness.runtime_policy.applied", status="COMPLETED", **{rule: True})
+    return rule
 
 
 def _safe_tool_observation(
@@ -1974,10 +2389,18 @@ def evidence_or_change(state: AgentGraphState, runtime: Runtime[AgentRuntimeCont
         classification_service=runtime.context.classification_service,
     )
     filesystem_job = result_summary.get("filesystem_job", {})
+    selected = None
+    if not filesystem_job and any(policy_enabled(rule) for rule in (
+        "retain_answer", "retain_partial_answer", "retain_locked_partial", "prefer_confirmed_missing",
+    )):
+        selected = select_grounded_delivery(state, runtime.context.evidence_delivery_validator)
+        if selected is not None:
+            result_summary["evidence_answer"] = selected["output_json"]
     return {
         "changeset_id": state.get("changeset_id"),
         "operation_plan_id": state.get("operation_plan_id"),
         "result_summary": result_summary,
+        **({"selected_evidence_invocation_id": selected["id"]} if selected else {}),
         "document_results": result_summary.get("document_results", []),
         "async_job_ids": [
             str(job_id)

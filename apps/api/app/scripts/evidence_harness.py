@@ -23,6 +23,64 @@ def main() -> None:
     """默认只检查；真实建议须--live，异常不回显原文、密钥或验证输入值。"""
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
+    scope_audit = sub.add_parser("optimization-scope", help="只读核对提示优化范围和完整验收是否衔接，零模型调用")
+    scope_audit.add_argument("--source", type=Path, required=True)
+    scope_audit.add_argument("--output", type=Path)
+    chat_e2e_run = sub.add_parser("chat-e2e-run", help="按用户实际收到的回执评分，默认只预检")
+    chat_e2e_run.add_argument("--dataset", type=Path, required=True)
+    chat_e2e_run.add_argument("--control", required=True, help="legacy、完整快照 ID 或已改善的开发复测目录")
+    chat_e2e_run.add_argument("--candidate", required=True, help="legacy、完整快照 ID 或已改善的开发复测目录")
+    chat_e2e_run.add_argument("--verify-files", action="store_true", help="预检时只读核对文件版本和索引")
+    chat_e2e_improve = sub.add_parser("chat-e2e-improve", help="从真实开发结果提出一版候选并端到端复测")
+    chat_e2e_improve.add_argument("--experiment", type=Path, required=True)
+    chat_e2e_improve.add_argument("--focus", choices=("evidence-coverage", "answer-omission"))
+    chat_e2e_improve.add_argument("--feedback-experiment", type=Path, help="同基线已完成的开发复测，可包含失败候选")
+    for entry in (chat_e2e_run, chat_e2e_improve):
+        entry.add_argument("--output", type=Path, required=True)
+        entry.add_argument("--max-chats", type=int, default=32)
+        entry.add_argument("--max-active-seconds", type=int, default=3600)
+        entry.add_argument("--repetitions", type=int, default=2)
+        entry.add_argument("--live", action="store_true")
+    chat_e2e_compare = sub.add_parser("chat-e2e-compare", help="只读复算端到端报告，无模型调用")
+    chat_e2e_compare.add_argument("--experiment", type=Path, required=True)
+    evolution = sub.add_parser("chat-e2e-evolve", help="自动提出可运行条件、冻结、真实复测并读取反馈")
+    evolution.add_argument("--experiment", type=Path, required=True)
+    evolution.add_argument("--output", type=Path, required=True)
+    evolution.add_argument("--max-rounds", type=int, default=3)
+    evolution.add_argument("--max-advisor-requests", type=int, help="整次实验的建议请求上限，包括修正无效提案")
+    evolution.add_argument("--max-no-gain", type=int, default=2)
+    evolution.add_argument("--max-chats", type=int, default=36)
+    evolution.add_argument("--max-active-seconds", type=int, default=7200)
+    evolution.add_argument("--repetitions", type=int, default=2)
+    evolution.add_argument("--holdout-dataset", type=Path, help="开发结束后单独验证，结果不回流给建议器")
+    evolution.add_argument("--history-experiment", type=Path, help="从同题集和模型的已封存实验读取开发反馈")
+    evolution.add_argument("--compact-feedback", action="store_true", help="建议器每题只看退步、待解决问题和一条诊断")
+    evolution.add_argument("--live", action="store_true", help="一次授权后自动执行预算内的完整实验")
+    evolution_compare = sub.add_parser("chat-e2e-evolve-compare", help="只读复算自主改进结果")
+    evolution_compare.add_argument("--experiment", type=Path, required=True)
+    failure_replay = sub.add_parser("chat-e2e-replay-failure", help="在只读测试库回放封存的首轮规划故障，零模型调用")
+    failure_replay.add_argument("--experiment", type=Path, required=True)
+    failure_replay.add_argument("--case-id", required=True)
+    failure_replay.add_argument("--repetition", type=int, required=True)
+    failure_replay.add_argument("--output", type=Path, required=True)
+    replay_improve = sub.add_parser("chat-e2e-replay-improve", help="让建议器选择一项改法并自动回放两个开发题")
+    replay_improve.add_argument("--experiment", type=Path, required=True)
+    replay_improve.add_argument("--replay", type=Path, required=True)
+    replay_improve.add_argument("--check-case-id", required=True)
+    replay_improve.add_argument("--check-repetition", type=int, required=True)
+    replay_improve.add_argument("--output", type=Path, required=True)
+    replay_improve.add_argument("--live", action="store_true", help="只调用一次建议器，后续回放零模型调用")
+    multi_round = sub.add_parser("multi-round-tune", help="在冻结开发轨迹上生成并回放受控的多轮回答策略")
+    multi_round.add_argument("--boundary", type=Path, required=True)
+    multi_round.add_argument("--development", type=Path, required=True)
+    multi_round.add_argument("--rubric", type=Path, required=True)
+    multi_round.add_argument("--output", type=Path, required=True)
+    multi_round.add_argument("--max-requests", type=int, default=1)
+    multi_round.add_argument("--max-active-seconds", type=int, default=300)
+    multi_round.add_argument("--advisor-max-output-tokens", type=int, default=3000)
+    multi_round.add_argument("--live", action="store_true", help="只实际调用建议器，开发轨迹使用离线回放")
+    multi_round_compare = sub.add_parser("multi-round-compare", help="独立重算多轮回放结果，零模型调用")
+    multi_round_compare.add_argument("--experiment", type=Path, required=True)
     prepare = sub.add_parser("prepare")
     prepare.add_argument("--dataset", type=Path, required=True)
     prepare.add_argument("--baseline", type=Path, required=True)
@@ -240,6 +298,29 @@ def main() -> None:
         command.add_argument("--codex-transport", choices=("auto", "https"))
         command.add_argument("--allow-model-profile-change", action=argparse.BooleanOptionalAction, default=None)
         command.add_argument("--live", action="store_true")
+    holdout_test = sub.add_parser("holdout-test", help="在冻结保留题上对照固定参考与候选，默认零调用预检")
+    holdout_test.add_argument("--batch", type=Path, required=True)
+    holdout_test.add_argument("--version", required=True, help="已冻结的单个四位候选版本号")
+    holdout_test.add_argument("--dataset", type=Path, required=True, help="冻结 cases-v1.json，旁边有确认标签和散列清单")
+    holdout_test.add_argument("--output", type=Path, required=True)
+    holdout_test.add_argument("--max-requests", type=int, required=True)
+    holdout_test.add_argument("--max-active-seconds", type=int, default=7200)
+    holdout_test.add_argument("--repetitions", type=int, choices=(2, 3), default=2)
+    holdout_test.add_argument("--max-consecutive-failures", type=int, choices=range(1, 6), default=3)
+    holdout_test.add_argument("--planner-max-output-tokens", type=int, choices=(3000, 6000, 8000), default=3000)
+    holdout_test.add_argument("--provider", choices=("openai-compatible", "codex-login"))
+    holdout_test.add_argument("--codex-model")
+    holdout_test.add_argument("--codex-transport", choices=("auto", "https"))
+    holdout_test.add_argument("--allow-model-profile-change", action=argparse.BooleanOptionalAction, default=None)
+    holdout_test.add_argument("--live", action="store_true")
+    holdout_compare = sub.add_parser("holdout-compare", help="只读重放固定候选的保留题结果，零模型调用")
+    holdout_compare.add_argument("--experiment", type=Path, required=True)
+    stage_snapshot = sub.add_parser("planner-snapshot-stage", help="从通过重放的保留验收登记指定候选快照")
+    stage_snapshot.add_argument("--batch", type=Path, required=True)
+    stage_snapshot.add_argument("--version", required=True)
+    stage_snapshot.add_argument("--experiment", type=Path, required=True)
+    show_snapshot = sub.add_parser("planner-snapshot-show", help="按内容散列核对快照及兼容状态，零模型调用")
+    show_snapshot.add_argument("--id", required=True)
     for name in ("repair-list", "repair-compare"):
         reader = sub.add_parser(name, help="只读重建所有版本与结果，不登录或调用模型")
         reader.add_argument("--experiment", type=Path, required=True)
@@ -249,7 +330,89 @@ def main() -> None:
     codex_probe.add_argument("--live", action="store_true")
     args = parser.parse_args()
     try:
-        if args.action == "codex-probe":
+        if args.action == "optimization-scope":
+            from app.modules.evidence_harness import optimization_scope
+            result = optimization_scope.audit(args.source, args.output)
+        elif args.action in {"chat-e2e-evolve", "chat-e2e-evolve-compare"}:
+            from app.modules.evidence_harness import runtime_evolution
+
+            if args.action == "chat-e2e-evolve-compare":
+                result = runtime_evolution.compare(args.experiment)
+            else:
+                from app.core.config import get_settings
+                import signal
+
+                budget = runtime_evolution.Limits(repetitions=args.repetitions,
+                    max_total_requests=args.max_advisor_requests if args.max_advisor_requests is not None else args.max_rounds,
+                    max_rounds=args.max_rounds if args.max_advisor_requests is not None else None, max_no_gain=args.max_no_gain,
+                    max_chats=args.max_chats, max_active_seconds=args.max_active_seconds)
+
+                def interrupt_runtime_evolution(_signal, _frame):
+                    """中断整批实验并保留当前记录。"""
+                    raise KeyboardInterrupt
+
+                previous = signal.signal(signal.SIGTERM, interrupt_runtime_evolution) if args.live else None
+                try:
+                    result = runtime_evolution.run(experiment=args.experiment, output=args.output,
+                        settings=get_settings(), budget=budget, holdout_path=args.holdout_dataset,
+                        history_path=args.history_experiment, live=args.live, compact_feedback=args.compact_feedback)
+                finally:
+                    if previous is not None:
+                        signal.signal(signal.SIGTERM, previous)
+        elif args.action == "chat-e2e-replay-failure":
+            from app.core.config import get_settings
+            from app.modules.evidence_harness.failure_replay import replay
+
+            result = replay(args.experiment, args.output, args.case_id, args.repetition, get_settings())
+        elif args.action == "chat-e2e-replay-improve":
+            from app.core.config import get_settings
+            from app.modules.evidence_harness.failure_replay_improvement import improve
+
+            result = improve(source=args.experiment, replay_path=args.replay, output=args.output,
+                             check_case=args.check_case_id, check_repetition=args.check_repetition,
+                             settings=get_settings(), live=args.live)
+        elif args.action.startswith("chat-e2e-"):
+            from app.modules.evidence_harness import chat_e2e
+            if args.action == "chat-e2e-compare":
+                result = chat_e2e.compare(args.experiment)
+            else:
+                from app.core.config import get_settings
+                budget = chat_e2e.Budget(repetitions=args.repetitions, max_chats=args.max_chats,
+                                         max_active_seconds=args.max_active_seconds)
+                options = dict(output=args.output, settings=get_settings(), budget=budget, live=args.live)
+                import signal
+
+                def interrupt_chat_e2e(_signal, _frame):
+                    raise KeyboardInterrupt
+
+                previous = signal.signal(signal.SIGTERM, interrupt_chat_e2e) if args.live else None
+                try:
+                    if args.action == "chat-e2e-improve":
+                        result = chat_e2e.improve(experiment=args.experiment, focus=args.focus,
+                                                  feedback_experiment=args.feedback_experiment, **options)
+                    else:
+                        result = chat_e2e.compare_policies(dataset_path=args.dataset, control=args.control,
+                                                           candidate=args.candidate, verify_files=args.verify_files, **options)
+                finally:
+                    if previous is not None:
+                        signal.signal(signal.SIGTERM, previous)
+        elif args.action in {"multi-round-tune", "multi-round-compare"}:
+            from app.modules.evidence_harness import multi_round_tuning
+            if args.action == "multi-round-compare":
+                result = multi_round_tuning.compare(args.experiment)
+            else:
+                options = {}
+                if args.live:
+                    from app.core.config import get_settings
+                    from app.modules.evidence_harness.config import validation_provider_options
+                    selected, _ = validation_provider_options()
+                    options = {k: selected[k] for k in ("provider", "codex_model", "codex_transport") if k in selected}
+                    options["settings"] = get_settings()
+                auth = multi_round_tuning.Authorization(max_total_requests=args.max_requests,
+                    max_active_seconds=args.max_active_seconds, advisor_max_output_tokens=args.advisor_max_output_tokens)
+                result = multi_round_tuning.tune(boundary_path=args.boundary, development_path=args.development,
+                    rubric_path=args.rubric, output=args.output, authorization=auth, live=args.live, **options)
+        elif args.action == "codex-probe":
             from app.core.config import get_settings
             from app.modules.evidence_harness.config import validation_provider_options
             from app.modules.evidence_harness.improvement import codex_backend
@@ -261,6 +424,45 @@ def main() -> None:
                 raise ValueError("CODEX_PROBE_REQUIRES_CODEX_PROVIDER")
             result = {**codex_backend.probe(selected["codex_model"], live=args.live,
                 **({"transport": selected["codex_transport"]} if "codex_transport" in selected else {})), "configuration_sources": sources}
+        elif args.action in {"planner-snapshot-stage", "planner-snapshot-show"}:
+            from app.core.config import get_settings
+            from app.modules.evidence_harness import planner_snapshots
+            settings = get_settings()
+            if args.action == "planner-snapshot-stage":
+                result = planner_snapshots.stage(batch_dir=args.batch, version=args.version,
+                    experiment=args.experiment, settings=settings)
+            else:
+                result = planner_snapshots.describe(settings, args.id)
+        elif args.action in {"holdout-test", "holdout-compare"}:
+            from app.modules.evidence_harness import holdout_comparison
+            if args.action == "holdout-compare":
+                result = holdout_comparison.compare(args.experiment)
+            else:
+                from app.core.config import get_settings
+                from app.modules.evidence_harness import repair_versions
+                from app.modules.evidence_harness.config import validation_provider_options
+                settings = get_settings()
+                selected, sources = validation_provider_options(provider=args.provider, codex_model=args.codex_model,
+                    codex_transport=args.codex_transport, allow_model_profile_change=args.allow_model_profile_change)
+                auth = repair_versions.Authorization(max_total_requests=args.max_requests,
+                    max_active_seconds=args.max_active_seconds, repetitions=args.repetitions,
+                    max_consecutive_failures=args.max_consecutive_failures,
+                    planner_max_output_tokens=args.planner_max_output_tokens)
+                options = dict(batch_dir=args.batch, version=args.version, dataset_path=args.dataset,
+                    output=args.output, settings=settings, authorization=auth, **selected)
+                if args.live:
+                    result = holdout_comparison.run(**options)
+                else:
+                    checked = holdout_comparison.check(**options)
+                    result = {"stage": "CHECK_PASSED", "model_calls": 0, "configuration_sources": sources,
+                        "case_count": len(checked["cases"]), "existing_holdout_count": len(checked["legacy"]),
+                        "new_holdout_count": len(checked["cases"]) - len(checked["legacy"]),
+                        "profile": checked["profile"], "planned_trials": checked["planned_trials"],
+                        "policy_ref": checked["item"]["policy_ref"],
+                        "planned_request_upper_bound": checked["planned_request_upper_bound"],
+                        "authorization_covers_trials": args.max_requests >= checked["planned_trials"],
+                        "authorization_covers_upper_bound": args.max_requests >= checked["planned_request_upper_bound"],
+                        "evaluation_level": "INITIAL_ROUTING", "evaluation_scope": "HOLDOUT_ONLY"}
         elif args.action.startswith("repair-"):
             from app.modules.evidence_harness import repair_versions
             if args.action in {"repair-list", "repair-compare"}:
@@ -355,8 +557,19 @@ def main() -> None:
                         max_active_seconds=args.max_active_seconds, planner_max_output_tokens=args.planner_max_output_tokens)
                     options = dict(**common, lock_dir=args.lock, split=args.split.upper(), authorization=auth)
                     checker, runner = campaign_confirmation.check, campaign_confirmation.run
-                if not args.live:
-                    checked = checker(**options)
+                # 在CLI真正启动提示优化前检查范围，不修改历史评分或候选权限。
+                checked, scope_report = None, None
+                if args.action in {"campaign-run", "campaign-loop"}:
+                    from app.modules.evidence_harness import optimization_scope
+                    if args.live:
+                        scope_report = optimization_scope.for_source(args.source, getattr(args, "history", ()))
+                    else:
+                        checked = checker(**options)
+                        scope_report = optimization_scope.for_checked(checked)
+                if scope_report is not None and not scope_report["launch_allowed"]:
+                    result = {**scope_report, "live_requested": args.live}
+                elif not args.live:
+                    checked = checked if checked is not None else checker(**options)
                     result = {"stage": "CHECK_PASSED", "model_calls": 0, "configuration_sources": sources,
                         "case_count": len(checked["cases"]), "profile": checked["profile"], "authorization": auth.model_dump(),
                         "planned_request_upper_bound": checked["planned_request_upper_bound"],
@@ -369,6 +582,8 @@ def main() -> None:
                     if "advisor_request_characters" in checked:
                         result.update(advisor_request_characters=checked["advisor_request_characters"],
                             advisor_request_limit=checked["advisor_request_limit"])
+                    if scope_report is not None:
+                        result["optimization_scope"] = scope_report
                     if "reference_candidate" in checked:
                         result.update(reference_mode=True, reference_policy_ref=checked["reference_candidate"]["prompt_ref"],
                             reference_source=checked["reference"]["path"], strategy=auth.strategy)
@@ -397,15 +612,21 @@ def main() -> None:
                     max_no_progress=args.max_no_progress, advisor_max_output_tokens=args.advisor_max_output_tokens,
                     planner_max_output_tokens=args.planner_max_output_tokens)
                 options = dict(source_dir=args.source, output=args.output, settings=settings, authorization=auth, **selected)
-                if not args.live:
-                    checked = adaptive_iteration.check(**options)
+                from app.modules.evidence_harness import optimization_scope
+                checked = None if args.live else adaptive_iteration.check(**options)
+                scope_report = (optimization_scope.for_source(args.source) if args.live
+                                else optimization_scope.for_checked(checked))
+                if not scope_report["launch_allowed"]:
+                    result = {**scope_report, "live_requested": args.live}
+                elif not args.live:
                     result = {"stage": "CHECK_PASSED", "model_calls": 0, "configuration_sources": sources,
                         "development_case_count": len(checked["cases"]), "holdout_usage": "EXCLUDED_FROM_ITERATION",
                         "diagnostic_items": len(checked["feedback"]["items"]),
                         "parameter_diagnostic_count": sum(len(i["parameter_diagnostics"]) for i in checked["feedback"]["items"]),
                         "authorization": auth.model_dump(), "profile": checked["profile"],
                         "provider": checked["provider"], "planned_request_upper_bound": checked["planned_request_upper_bound"],
-                        "authorization_covers_upper_bound": checked["authorization_covers_upper_bound"], "automatically_adopted": False}
+                        "authorization_covers_upper_bound": checked["authorization_covers_upper_bound"], "automatically_adopted": False,
+                        "optimization_scope": scope_report}
                 else:
                     import signal
                     def interrupt_iteration(_signal, _frame):
